@@ -1,0 +1,37 @@
+/node_modules
+/oh_modules
+/local.properties
+/.idea
+**/build
+/.hvigor
+.cxx
+/.clangd
+/.clang-format
+/.clang-tidy
+**/.test
+/.appanalyzer
+# ---- 本地签名配置（含明文密码与绝对路径，不入库；恢复本地构建：cp build-profile.local.json5 build-profile.json5） ----
+/build-profile.local.json5
+
+# ---- 密钥与证书 ----
+*.p12
+*.pfx
+*.jks
+*.cer
+*.p7b
+*.key
+*.pem
+
+# ---- 环境变量与本地配置 ----
+.env
+.env.*
+!.env.example
+
+# ---- 系统与编辑器 ----
+.DS_Store
+*.swp
+*~
+
+# ---- 日志与临时文件 ----
+*.log
+/tmp/

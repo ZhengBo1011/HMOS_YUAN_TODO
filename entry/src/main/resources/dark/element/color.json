@@ -1,0 +1,72 @@
+{
+  "color": [
+    {
+      "name": "start_window_background",
+      "value": "#000000"
+    },
+    {
+      "name": "widget_bg_clear",
+      "value": "#99000000"
+    },
+    {
+      "name": "widget_bg_solid",
+      "value": "#1C1C1E"
+    },
+    {
+      "name": "owner_warning_bg",
+      "value": "#4A2024"
+    },
+    {
+      "name": "owner_warning_text",
+      "value": "#FF6B6B"
+    },
+    {
+      "name": "dialog_bg",
+      "value": "#1C1C1E"
+    },
+    {
+      "name": "fill_soft",
+      "value": "#14FFFFFF"
+    },
+    {
+      "name": "fill_zebra",
+      "value": "#0AFFFFFF"
+    },
+    {
+      "name": "tint_danger",
+      "value": "#33C7000B"
+    },
+    {
+      "name": "tint_success",
+      "value": "#330E8C5A"
+    },
+    {
+      "name": "tint_warning",
+      "value": "#33E8862C"
+    },
+    {
+      "name": "text_brand",
+      "value": "#6CB0FF"
+    },
+    {
+      "name": "text_danger",
+      "value": "#FF6B6B"
+    },
+    {
+      "name": "text_success",
+      "value": "#4ED8A0"
+    },
+    {
+      "name": "text_warning",
+      "value": "#FFB066"
+    },
+    {
+      "name": "btn_disabled_bg",
+      "value": "#2C2C2E"
+    },
+    {
+      "name": "btn_disabled_text",
+      "value": "#9C9C9C"
+    }
+  ]
+}

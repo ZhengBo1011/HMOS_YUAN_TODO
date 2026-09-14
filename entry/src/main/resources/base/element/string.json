@@ -1,0 +1,40 @@
+{
+  "string": [
+    {
+      "name": "module_desc",
+      "value": "待办中枢元服务：微软待办与系统日历双向同步"
+    },
+    {
+      "name": "EntryAbility_desc",
+      "value": "微软待办基础体验与系统日历双向同步"
+    },
+    {
+      "name": "EntryAbility_label",
+      "value": "待办中枢"
+    },
+    {
+      "name": "calendar_read_reason",
+      "value": "读取本元服务写入系统日历的日程，保证日历改动可回流到微软待办"
+    },
+    {
+      "name": "calendar_write_reason",
+      "value": "将带截止日期的微软待办任务投影为系统日程，借助系统日历提醒"
+    },
+    {
+      "name": "EntryFormAbility_desc",
+      "value": "提供唯一一张我的一天桌面卡片"
+    },
+    {
+      "name": "widget_display_name",
+      "value": "我的一天"
+    },
+    {
+      "name": "widget_desc",
+      "value": "查看并完成今天的待办"
+    },
+    {
+      "name": "page_text_font_size",
+      "value": "50fp"
+    }
+  ]
+}
