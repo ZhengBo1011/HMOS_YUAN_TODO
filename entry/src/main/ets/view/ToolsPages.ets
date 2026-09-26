@@ -12,6 +12,7 @@ import { CryptoUtil } from '../util/CryptoUtil';
 import { TimeUtil } from '../util/TimeUtil';
 import { errMsg } from '../util/ErrorUtil';
 import { SystemBarUtil } from '../util/SystemBarUtil';
+import { DonationSection } from './DonationView';
 import { SettingRow, EmptyHint, BRAND, DANGER, SUCCESS, WARNING, FILL_SOFT,
   FILL_ZEBRA, TINT_DANGER, TINT_SUCCESS, TINT_WARNING, DISABLED_BTN_MODIFIER,
   headerRightPad, TEXT_BRAND, TEXT_DANGER, TEXT_SUCCESS, TEXT_WARNING } from './components';
@@ -910,6 +911,9 @@ export struct SupportPage {
                 .borderRadius(12)
                 .backgroundColor(FILL_SOFT)
             }
+
+            // 内购之外的第二种方式：扫码打赏（纯客户端能力，不涉及支付 SDK）
+            DonationSection()
           }
           .width('100%')
           .padding({ left: 16, right: 16, bottom: 30 })
