@@ -76,6 +76,23 @@ export class GraphService {
     return list;
   }
 
+  /**
+   * 删除清单（Graph 会连带删除其下所有任务与 checklist）。
+   * 404 = 云端已经不存在，等同于删除成功（清规格首条的顺序要求：
+   * 「Graph DELETE 成功 → 本地入回收站」，不该因为重复删除而中断）。
+   */
+  static async deleteList(listId: string): Promise<void> {
+    const url = `${AuthConfig.GRAPH_BASE}/me/todo/lists/${listId}`;
+    try {
+      await GraphService.call('DELETE', url);
+    } catch (e) {
+      if (e instanceof HttpError && e.status === 404) {
+        return;
+      }
+      throw e as Error;
+    }
+  }
+
   /** 创建任务（含状态/优先级/提醒/截止/备注/重复；步骤由 reconcileSteps 单独写入） */
   static async createTask(listId: string, title: string, dueMs: number, notes: string,
     recur: string, status: string = 'notStarted', importance: string = 'normal',
