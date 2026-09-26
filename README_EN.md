@@ -17,7 +17,7 @@ The **HarmonyOS atomic service** edition of Todo Hub: install-free and instantly
 - Package type: `atomicService`, single `entry` module
 - Device types: phone / tablet
 
-> **Status: v1.0.0 (Preview)**. The **1.0 major version stays free forever** — no payment entry at all. The one-time buyout (¥5 list / ¥3 launch price) will only take effect after **2.0** ships, and 2.0 is not coming any time soon.
+> **Status: v1.1.0 (Stable)**. The **1.x line stays free forever** — no payment entry at all. The one-time buyout (¥5 list / ¥3 launch price) will only take effect after **2.0** ships, and 2.0 is not coming any time soon.
 
 ---
 
@@ -94,7 +94,22 @@ cd HMOS_YUAN_TODO
 
 ## 5. Changelog
 
-### v1.0.0 (2026-09-14, versionCode 5)
+### v1.1.0 (2026-09-26, versionCode 6, **Stable**)
+
+- Title bar layout: the "Sync" button now sits next to the title instead of being pushed to the far right by the system capsule; long titles shrink automatically and neither ever leaves the screen.
+- The Support page adds Alipay / WeChat donation QR codes: tap to zoom (pinch supported) or save to the gallery.
+- **List trash**: a deleted list keeps its tasks for 30 days — restore everything as it was, or delete permanently.
+- Fixed the risk of a deleted list being wiped by sync; tasks orphaned by that deletion no longer show up separately in the task trash.
+- Today uses a fuller date rule: tasks whose start date or reminder falls on today are no longer missed.
+- Today adds "Include tomorrow" and "Include undated" toggles (off by default); the header counters stay unchanged.
+- The "Huawei account" entry is hidden from the profile page.
+- Creating a task can now pick the destination list: a "+ New task" button exists on every list page and on the My Day page.
+- Create and edit share one form (title, notes, due date & time, priority, reminder, recurrence); the old "quick add" now asks for the full set before adding.
+- Microsoft built-in lists ("Tasks", "Flagged Emails", …) no longer offer delete — deleting them would just get them rebuilt in the cloud.
+- Fixed new tasks landing at the bottom of the list and looking like nothing was created (now ordered by due time).
+- Fixed the due date / due time rows in the dialog not responding, and the soft keyboard covering the bottom "Create" button.
+
+### v1.0.0 (2026-09-14, versionCode 5, **Public Beta**)
 
 - **Trash**: deleted tasks are kept for 30 days, restorable or permanently deletable; expired items are auto-cleaned.
 - **Widget no longer limits the number of tasks**; all My Day items are rendered and scrollable in the widget.
@@ -114,7 +129,7 @@ cd HMOS_YUAN_TODO
 
 ## 6. Roadmap
 
-- **Current (v1.0.0, this release)**: trash, unlimited widget rows and appearance fixes, changelog entry, calendar sync off by default, naming alignment, free/buyout policy.
+- **Current (v1.1.0, this release)**: list trash, unlimited widget rows and appearance fixes, dedicated create/edit entries with a full form, fuller date rule with include-toggles, free/buyout policy.
 - **2.0 (later, not imminent)**: buyout mode enabled (¥5 list / ¥3 launch); further capabilities TBD.
 
 ## 7. License
