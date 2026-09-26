@@ -6,7 +6,6 @@ import { MsAuthService } from '../core/MsAuthService';
 import { CalendarBridge, OwnerState } from '../core/CalendarBridge';
 import { EntitlementService, EntitlementState } from '../core/EntitlementService';
 import { WidgetService, CardMode } from '../core/WidgetService';
-import { HuaweiAccountService } from '../core/HuaweiAccountService';
 import { SyncEngine } from '../core/SyncEngine';
 import { errMsg } from '../util/ErrorUtil';
 import { PageTitle, SettingRow, SwitchRow, BRAND, DANGER, SUCCESS, FILL_SOFT,
@@ -39,11 +38,17 @@ export struct MineView {
   };
 
   @State userName: string = '';
-  @State hwLogged: boolean = false;
   /** 日历双向同步默认关闭（V1.0.0）：由用户在「我的 - 系统日历」手动打开 */
   @State calSyncOn: boolean = false;
   @State reminder9am: boolean = true;
   @State doneKeep: boolean = false;
+  /**
+   * 今日事两个聚合开关（V1.1.0，默认关）。
+   * 只影响「今日事」列表里多显示哪些任务，**不改变顶部统计口径**；
+   * 与今日事页上的同名开关共用同一组持久化键，两处状态始终一致。
+   */
+  @State aggTomorrow: boolean = false;
+  @State aggNoTime: boolean = false;
   @State cardMode: CardMode = 'solid';
   @State ownerText: string = '未启用';
   /** 回收站条数（入口右侧展示，V1.0.0 新增） */
@@ -69,10 +74,11 @@ export struct MineView {
   async reload(): Promise<void> {
     const ctx = this.ctx();
     this.userName = await StoreService.getMeta(ctx, 'userName');
-    this.hwLogged = await HuaweiAccountService.isLoggedIn(ctx);
     this.calSyncOn = await CalendarBridge.calSyncEnabled(ctx);
     this.reminder9am = await CalendarBridge.reminder9amEnabled(ctx);
     this.doneKeep = await CalendarBridge.doneKeepEnabled(ctx);
+    this.aggTomorrow = await StoreService.isAggOn(ctx, 'agg_tomorrow');
+    this.aggNoTime = await StoreService.isAggOn(ctx, 'agg_no_time');
     this.cardMode = await WidgetService.getCardMode(ctx);
     this.ent = await EntitlementService.state(ctx);
     this.trashCount = (await StoreService.getTrashedTasks(ctx)).length;
@@ -130,16 +136,11 @@ export struct MineView {
     await this.reload();
   }
 
-  private async loginHuawei(): Promise<void> {
-    try {
-      await HuaweiAccountService.login(this.ctx());
-      await this.reload();
-      this.getUIContext().getPromptAction().showToast({ message: '华为账号已登录', duration: 2000 });
-    } catch (e) {
-      const code = (e as Record<string, Object>)['code'];
-      const msg = code !== undefined ? HuaweiAccountService.errorCodeMessage(Number(code)) : errMsg(e);
-      this.getUIContext().getPromptAction().showToast({ message: msg, duration: 3000 });
-    }
+  /** 切换今日事聚合开关；刷新同时让今日事页重算，两处开关不会各说各话 */
+  private async toggleAgg(key: string, on: boolean): Promise<void> {
+    const ctx = this.ctx();
+    await StoreService.setMeta(ctx, key, on ? '1' : '0');
+    AppStorage.setOrCreate('dataTick', (AppStorage.get<number>('dataTick') ?? 0) + 1);
   }
 
   private async logoutMs(): Promise<void> {
@@ -198,7 +199,7 @@ export struct MineView {
     Column() {
       PageTitle({
         title: '个人中心',
-        subtitle: this.ent.activated ? '元服务已激活 · 感谢支持' : '1.0 大版本免费使用中'
+        subtitle: this.ent.activated ? '元服务已激活 · 感谢支持' : '1.x 大版本免费使用中'
       })
 
       Scroll() {
@@ -217,13 +218,6 @@ export struct MineView {
                   this.pathStack.pushPathByName('msDeviceLogin', '');
                 }
               }
-            })
-            Divider().color(FILL_SOFT)
-            SettingRow({
-              label: '华为账号',
-              value: this.hwLogged ? '已登录' : '未登录',
-              arrow: !this.hwLogged,
-              onTap: () => this.loginHuawei()
             })
             Divider().color(FILL_SOFT)
             SettingRow({
@@ -285,6 +279,28 @@ export struct MineView {
                 await CalendarBridge.setDoneKeep(this.ctx(), on);
                 await this.reload();
               }
+            })
+          }
+          .width('100%')
+          .borderRadius(16)
+          .backgroundColor($r('sys.color.comp_background_list_card'))
+          .clip(true)
+
+          // 今日事聚合（V1.1.0）
+          this.groupTitle('今日事聚合')
+          Column() {
+            SwitchRow({
+              label: '聚合明日事',
+              desc: '把明天到期的任务一起并进「今日事」，默认关闭',
+              on: this.aggTomorrow,
+              onToggle: (on: boolean) => this.toggleAgg('agg_tomorrow', on)
+            })
+            Divider().color(FILL_SOFT)
+            SwitchRow({
+              label: '聚合未设置时间任务',
+              desc: '把没有截止日期的任务一起并进「今日事」，默认关闭',
+              on: this.aggNoTime,
+              onToggle: (on: boolean) => this.toggleAgg('agg_no_time', on)
             })
           }
           .width('100%')
@@ -368,7 +384,7 @@ export struct MineView {
             })
             Divider().color(FILL_SOFT)
             SettingRow({
-              label: '元服务激活（1.0 免费）',
+              label: '元服务激活（1.x 免费）',
               value: this.ent.activated ? '已激活' : '无需激活',
               onTap: () => this.pathStack.pushPathByName('activation', '')
             })

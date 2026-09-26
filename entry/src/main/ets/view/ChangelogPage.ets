@@ -1,5 +1,13 @@
 import { bundleManager } from '@kit.AbilityKit';
-import { BRAND, headerRightPad } from './components';
+import {
+  BRAND,
+  FILL_SOFT,
+  TEXT_SUCCESS,
+  TEXT_WARNING,
+  TINT_SUCCESS,
+  TINT_WARNING,
+  headerRightPad
+} from './components';
 
 /**
  * 更新日志（V1.0.0 新增，入口：我的 → 工具 → 更新日志）。
@@ -7,16 +15,49 @@ import { BRAND, headerRightPad } from './components';
  * 让用户在元服务内就能回看历次版本改了什么，不必去应用市场翻版本说明。
  * 数据来源：元服务的实际发布记录；当前安装版本由 bundle 版本号动态标记，
  * 因此同一版本号（versionName）的条目会自动打上「当前版本」角标。
+ *
+ * `stage` 是版本阶段（正式版 / 公测版 / 预览版），与 `version` 一样随条目写死。
+ * 为什么不读 bundle 现值推：阶段是**发布属性**而非代码属性 —— 中途安装过公测包的用户
+ * 升级到正式包后，`bundleManager` 只能告诉他「你现在是 1.1.0」，推不出「这条是正式版」；
+ * 阶段跟着发布记录走，才是这个版本当年到底处于什么状态。
  */
 interface ChangelogEntry {
   version: string;
+  /** 版本阶段：正式版 / 公测版 / 预览版 */
+  stage: string;
   date: string;
   items: string[];
 }
 
+/** 阶段徽标的前景色 / 背景色（ArkTS 要求对象类型必须显式声明） */
+interface StageStyle {
+  fg: Resource;
+  bg: Resource;
+}
+
 const CHANGELOG: ChangelogEntry[] = [
   {
+    version: '1.1.0',
+    stage: '正式版',
+    date: '2026-09-26',
+    items: [
+      '顶栏排版调整：「同步」按钮紧挨标题右侧，不再被系统胶囊挤到栏尾；标题过长时自动收窄，两者都不会出屏。',
+      '「支持开发」页新增支付宝 / 微信打赏二维码：点击看大图、支持双指缩放，也可一键保存到系统相册。',
+      '新增清单回收站：删除的清单连同其中的任务保留 30 天，可一键原样恢复（清单、任务与清单项全部搬回），也可彻底删除。',
+      '修复删除清单后被同步抹除的隐患，并统一：因删除清单牵连的任务不再单独出现在任务回收站里，避免恢复时的重复与错乱。',
+      '今日事改用更完整的日期判定：只有开始日期或提醒落在今天的任务，以前会被漏掉，现在能正确出现在今天。',
+      '今日事新增「聚合明日事」「聚合未设置时间任务」两个开关（默认关闭），打开后把这两类任务并进今天；顶部统计不随开关变化。',
+      '个人中心隐藏「华为账号」入口，版本号升级为 1.1.0。',
+      '新建任务可以自己挑清单：任意清单页和我的一天页都新增了「+ 新建任务」，填之前先选要加到哪个清单，不再固定落到默认清单。',
+      '新建和编辑用的是同一份表单，标题、描述、截止日期与时间、优先级、提醒、重复都能填；原来的「快速新增」也改成先填完整、再添加。',
+      '微软自带的清单（如「任务」「Flagged Emails」）不再出现删除按钮，删掉会被云端自动重建，现在点不出这个操作。',
+      '修复新建任务后任务掉到列表最底、看着像没建上的问题：现在按截止时间排序，最近要做的排在最前面。',
+      '修复新建/编辑弹窗里点「截止日期」「截止时刻」没反应；手机键盘弹出时也不再挡住底部的「创建」按钮。'
+    ]
+  },
+  {
     version: '1.0.0',
+    stage: '公测版',
     date: '2026-09-14',
     items: [
       '新增回收站：删除的任务保留 30 天，可随时恢复或彻底删除；超过保留期会自动清理。',
@@ -32,6 +73,7 @@ const CHANGELOG: ChangelogEntry[] = [
   },
   {
     version: '1.0.0-preview',
+    stage: '预览版',
     date: '2026-09-11',
     items: [
       '元服务首个可用版本：微软待办清单与任务的双向同步、系统日历投影与回流。',
@@ -85,6 +127,23 @@ export struct ChangelogPage {
     this.expanded = next;
   }
 
+  /**
+   * 版本阶段徽标的配色。正式版用成功色、公测版用警告色（都取语义色浅底 + 其文字版，
+   * 保证深浅主题下都 ≥4.5:1）；预览版没有对外承诺，用中性灰。
+   *
+   * ⚠️ 返回值必须走显式 interface：ArkTS 不允许 `{ fg: Resource, bg: Resource }`
+   * 这种内联结构写在方法签名上（arkts-no-obj-literals-as-types），会被编译挡下来。
+   */
+  private stageStyle(stage: string): StageStyle {
+    if (stage === '正式版') {
+      return { fg: TEXT_SUCCESS, bg: TINT_SUCCESS };
+    }
+    if (stage === '公测版') {
+      return { fg: TEXT_WARNING, bg: TINT_WARNING };
+    }
+    return { fg: $r('sys.color.font_secondary'), bg: FILL_SOFT };
+  }
+
   build() {
     NavDestination() {
       Column() {
@@ -124,6 +183,12 @@ export struct ChangelogPage {
                     .padding({ left: 8, right: 8, top: 3, bottom: 3 })
                     .borderRadius(8)
                     .backgroundColor(BRAND)
+                  Text(e.stage)
+                    .fontSize(10)
+                    .fontColor(this.stageStyle(e.stage).fg)
+                    .padding({ left: 6, right: 6, top: 2, bottom: 2 })
+                    .borderRadius(999)
+                    .backgroundColor(this.stageStyle(e.stage).bg)
                   Text(e.date)
                     .fontSize(12)
                     .fontColor($r('sys.color.font_tertiary'))
