@@ -2,12 +2,12 @@ import { common } from '@kit.AbilityKit';
 import { StoreService } from '../core/StoreService';
 import { WidgetService } from '../core/WidgetService';
 import { CalendarBridge } from '../core/CalendarBridge';
-import { TodoListRow, TodoTaskRow, TaskDraft, emptyDraft, TodayOverview } from '../model/TodoModels';
+import { TodoListRow, TodoTaskRow, TodayOverview } from '../model/TodoModels';
 import { StepUtil } from '../util/RecurUtil';
 import { TimeUtil } from '../util/TimeUtil';
 import { errMsg } from '../util/ErrorUtil';
 import { PageTitle, StatTile, TaskRow, EmptyHint, TaskEditDialog, TaskEditResult,
-  BRAND, DANGER, WARNING, FILL_SOFT, TEXT_BRAND, TEXT_DANGER, TEXT_WARNING , DISABLED_BTN_MODIFIER } from './components';
+  BRAND, DANGER, WARNING, FILL_SOFT, TEXT_BRAND, TEXT_DANGER, TEXT_WARNING } from './components';
 
 /**
  * 今日事（顶栏显示为「我的一天」，V1.0.0 起与完整 App 的命名口径对齐，
@@ -27,11 +27,16 @@ export struct TodayView {
   onSync: () => void = () => {
   };
 
+  /**
+   * 顶部统计口径（statScope）独立于「聚合明日事 / 聚合未设置时间任务」两个开关：
+   * 开关只影响列表里多显示哪些任务，不该让「今天要做多少 / 完成率」跟着变。
+   * 两个开关只在「我的」中提供（唯一入口，键 agg_tomorrow / agg_no_time），
+   * 本页不再复述控件 —— 否则同页两处同源开关容易让人误以为二者互不相干。
+   */
   @State overview: TodayOverview = { dueToday: 0, overdue: 0, myDay: 0, done: 0, total: 0 };
   @State tasks: TodoTaskRow[] = [];
   @State lists: TodoListRow[] = [];
   @State quickTitle: string = '';
-  @State busy: boolean = false;
   private dialog: CustomDialogController | null = null;
 
   aboutToAppear(): void {
@@ -49,8 +54,12 @@ export struct TodayView {
 
   async reload(): Promise<void> {
     const ctx = this.ctx();
-    this.overview = await StoreService.getTodayOverview(ctx);
-    this.tasks = await StoreService.getTodayTasks(ctx);
+    // 统计口径与列表取数分开：统计恒用 statScope，列表走完整分类器
+    this.overview = await StoreService.getTodayStatScope(ctx);
+    const agg = await StoreService.getTodayAggregate(ctx);
+    // 必须排序：agg.today 的顺序跟着数据文件的物理顺序走，新建的任务 push 在末尾，
+    // 不排的话刚建好的任务会掉到列表最底部（真机实测过，看起来像「没建上」）。
+    this.tasks = StoreService.sortToday(agg.today);
     this.lists = await StoreService.getLists(ctx);
   }
 
@@ -67,30 +76,89 @@ export struct TodayView {
     return this.lists[0];
   }
 
-  private async quickAdd(): Promise<void> {
-    const title = this.quickTitle.trim();
-    if (title.length === 0 || this.busy) {
-      return;
-    }
-    const list = this.defaultList();
-    if (list === null) {
+  /**
+   * 「我的一天」的新建入口（与清单详情页的「+ 新建任务」同路径）。
+   *
+   * 旧逻辑在这里直接落库：写完标题就建一条，固定落「任务」默认清单、固定今天截止，
+   * 目标清单、描述、优先级、提醒、重复一个都填不了。现在改成打开 TaskEditDialog ——
+   * 与编辑已有任务用的是同一份表单，新增与编辑的字段口径不可能走偏，
+   * 本方法只负责「预填什么默认值」。
+   *
+   * @param prefillTitle 快速新增栏里已经写好的标题（可为空串，即纯粹点按钮新建）
+   */
+  private openCreate(prefillTitle: string): void {
+    if (this.lists.length === 0) {
       this.getUIContext().getPromptAction().showToast({ message: '请先同步微软清单', duration: 2000 });
       return;
     }
-    this.busy = true;
+    const names: string[] = [];
+    const ids: string[] = [];
+    for (const l of this.lists) {
+      names.push(l.displayName.length > 0 ? l.displayName : '未命名清单');
+      ids.push(l.id);
+    }
+    const def = this.defaultList();
+    this.dialog = new CustomDialogController({
+      builder: TaskEditDialog({
+        taskId: '',
+        listName: '我的一天',
+        listNames: names,
+        listIds: ids,
+        initListId: def !== null ? def.id : '',
+        initTitle: prefillTitle,
+        // 从「今日事」里新建，十有八九就是今天要做的事，默认落在今天
+        initDueMs: TimeUtil.dayStart(Date.now()),
+        initDueMin: -1,
+        initPriority: 1,
+        initRecurIdx: 0,
+        initNotes: '',
+        initSteps: '',
+        // 我的一天：标题栏文案与开关都按「加进我的一天」给默认值，用户可再改
+        initMyDay: true,
+        initCalOn: true,
+        onConfirm: (result: TaskEditResult) => this.createTask(result),
+        onDelete: (taskId: string) => this.deleteTask(taskId)
+      }),
+      autoCancel: true,
+      alignment: DialogAlignment.Bottom,
+      customStyle: true
+    });
+    this.dialog.open();
+  }
+
+  /**
+   * 新建落库。目标清单以用户在下拉里选的为准；下拉为空或选了已不存在的清单时退回默认清单。
+   * 边界：一个候选清单都没有（尚未同步过）时，根本无从谈起建在哪 —— 直接提示，不弹窗。
+   */
+  private async createTask(result: TaskEditResult): Promise<void> {
+    const title = result.draft.title;
+    if (title.length === 0) {
+      return;
+    }
+    let listId: string = result.listId;
+    let listName: string = '';
+    for (const l of this.lists) {
+      if (l.id === listId) {
+        listName = l.displayName;
+        break;
+      }
+    }
+    if (listName.length === 0) {
+      const def = this.defaultList();
+      if (def === null) {
+        this.getUIContext().getPromptAction().showToast({ message: '请先同步微软清单', duration: 2000 });
+        return;
+      }
+      listId = def.id;
+      listName = def.displayName;
+    }
+    this.quickTitle = '';
+    const ctx = this.ctx();
     try {
-      const ctx = this.ctx();
-      const draft: TaskDraft = emptyDraft();
-      draft.title = title;
-      draft.dueMs = TimeUtil.dayStart(Date.now());
-      draft.myDay = true;
-      await StoreService.insertLocalTask(ctx, list.id, list.displayName, draft);
-      this.quickTitle = '';
-      await this.afterChange('已加入我的一天');
+      await StoreService.insertLocalTask(ctx, listId, listName, result.draft);
+      await this.afterChange('已创建');
     } catch (e) {
       this.getUIContext().getPromptAction().showToast({ message: errMsg(e), duration: 2500 });
-    } finally {
-      this.busy = false;
     }
   }
 
@@ -122,6 +190,7 @@ export struct TodayView {
         initRecurIdx: recurIndexOf(row.recur),
         initNotes: row.notes,
         initSteps: stepsTextOf(row.steps),
+        initRemindMs: row.remindMs,
         initMyDay: row.myDay === 1,
         initCalOn: row.calOn === 1,
         onConfirm: (result: TaskEditResult) => this.saveEdit(result),
@@ -144,6 +213,7 @@ export struct TodayView {
       notes: result.draft.notes,
       steps: result.draft.steps,
       importance: result.draft.priority === 2 ? 'high' : (result.draft.priority === 0 ? 'low' : 'normal'),
+      remindMs: result.draft.remindMs,
       myDay: result.draft.myDay,
       calOn: result.draft.calOn
     });
@@ -209,23 +279,36 @@ export struct TodayView {
           .borderRadius(16)
           .backgroundColor($r('sys.color.comp_background_list_card'))
 
-          // 快速新增
-          Row({ space: 10 }) {
-            TextInput({ text: this.quickTitle, placeholder: '快速新增到「我的一天」' })
-              .onChange((v: string) => {
-                this.quickTitle = v;
-              })
-              .onSubmit(() => this.quickAdd())
-              .height(42)
-              .borderRadius(12)
-              .backgroundColor(FILL_SOFT)
-              .layoutWeight(1)
-            Button('添加')
-              .height(42)
-              .backgroundColor(BRAND)
-              .enabled(this.quickTitle.trim().length > 0 && !this.busy)
-              .attributeModifier(DISABLED_BTN_MODIFIER)
-              .onClick(() => this.quickAdd())
+          // 快速新增：先在输入框写个标题，点「添加」补全部属性（目标清单/截止/优先级/提醒/重复）
+          Column({ space: 8 }) {
+            Row({ space: 10 }) {
+              TextInput({ text: this.quickTitle, placeholder: '快速新增到「我的一天」' })
+                .onChange((v: string) => {
+                  this.quickTitle = v;
+                })
+                .onSubmit(() => this.openCreate(this.quickTitle))
+                .height(42)
+                .borderRadius(12)
+                .backgroundColor(FILL_SOFT)
+                .layoutWeight(1)
+              Button('添加')
+                .height(42)
+                .backgroundColor(BRAND)
+                .onClick(() => this.openCreate(this.quickTitle))
+            }
+            .width('100%')
+
+            // 「我的一天」的专属新建入口：不预填标题，直接从清单下拉开始选
+            Button({ type: ButtonType.Normal }) {
+              Text('+ 新建任务 · 可选清单 / 填完整属性')
+                .fontSize(13)
+                .fontColor(TEXT_BRAND)
+            }
+            .height(38)
+            .width('100%')
+            .borderRadius(12)
+            .backgroundColor(FILL_SOFT)
+            .onClick(() => this.openCreate(this.quickTitle))
           }
           .width('100%')
 
@@ -260,7 +343,8 @@ export struct TodayView {
             .width('100%')
           }
 
-          Text('元服务只提供今日截止、已逾期与我的一天的轻量聚合；进阶排序、完成激励与每周回顾在完整 App 中提供。')
+          Text('元服务只提供今日截止、已逾期与我的一天的轻量聚合；进阶排序、完成激励与每周回顾在完整 App 中提供。' +
+            '若想把明天到期或未设定时间的任务也并进这一页，可在「我的」里开启聚合。')
             .fontSize(11)
             .fontColor($r('sys.color.font_tertiary'))
             .width('100%')

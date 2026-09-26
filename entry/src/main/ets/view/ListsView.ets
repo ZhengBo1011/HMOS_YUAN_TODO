@@ -1,9 +1,11 @@
 import { common } from '@kit.AbilityKit';
 import { StoreService } from '../core/StoreService';
 import { GraphService } from '../core/GraphService';
-import { TodoListRow } from '../model/TodoModels';
+import { ListTrashService } from '../core/ListTrashService';
+import { TodoListRow, TrashListRow } from '../model/TodoModels';
 import { errMsg } from '../util/ErrorUtil';
-import { PageTitle, ListCard, EmptyHint, BRAND, FILL_SOFT, TEXT_BRAND , DISABLED_BTN_MODIFIER } from './components';
+import { PageTitle, ListCard, EmptyHint, BRAND, FILL_SOFT, TEXT_BRAND , DISABLED_BTN_MODIFIER,
+  confirmDeleteList } from './components';
 
 /**
  * 清单页：清单列表 + 新建清单 + 手动同步 + 账户入口。
@@ -21,6 +23,8 @@ export struct ListsView {
   };
 
   @State lists: TodoListRow[] = [];
+  /** 允许出现删除入口的清单 id（微软内置清单与试删被拒的清单不在其中） */
+  @State deletableIds: string[] = [];
   @State newListName: string = '';
   @State showNewList: boolean = false;
   @State busy: boolean = false;
@@ -40,6 +44,40 @@ export struct ListsView {
   async reload(): Promise<void> {
     const ctx = this.ctx();
     this.lists = await StoreService.getLists(ctx);
+    // 删除入口的判据放在数据层（StoreService.canDeleteList）：
+    // 微软对个人账户不返回 wellKnownListName，界面侧单看该字段会误判成可删。
+    const canDel: string[] = [];
+    for (const l of this.lists) {
+      if (await StoreService.canDeleteList(ctx, l.id)) {
+        canDel.push(l.id);
+      }
+    }
+    this.deletableIds = canDel;
+  }
+
+  /**
+   * 删除清单：走 ListTrashService（Graph DELETE 成功 → 本地入回收站）。
+   * 这里只负责「确认 + 反馈」，失败与否的落地都在服务层。
+   */
+  private confirmDelete(l: TodoListRow): void {
+    const ctx = this.ctx();
+    confirmDeleteList(this.getUIContext(), l.displayName, l.activeCount, () => {
+      ListTrashService.deleteList(ctx, l.id).then((entry: TrashListRow | null) => {
+        if (entry === null) {
+          this.getUIContext().getPromptAction()
+            .showToast({ message: '该清单不可删除', duration: 2000 });
+          return;
+        }
+        this.lists = [];
+        this.reload();
+        AppStorage.setOrCreate('dataTick', (AppStorage.get<number>('dataTick') ?? 0) + 1);
+        this.getUIContext().getPromptAction()
+          .showToast({ message: '已删除，可在回收站恢复', duration: 2200 });
+      }).catch((e: Error) => {
+        this.getUIContext().getPromptAction()
+          .showToast({ message: errMsg(e), duration: 3000 });
+      });
+    });
   }
 
   private async createList(): Promise<void> {
@@ -131,13 +169,16 @@ export struct ListsView {
               hint: '点击右上角「同步」从微软待办拉取清单'
             })
           } else {
-            Column({ space: 8 }) {
+            Column({ space: 6 }) {
               ForEach(this.lists, (l: TodoListRow) => {
                 ListCard({
                   displayName: l.displayName,
                   activeCount: l.activeCount,
                   dueSoonCount: l.dueSoonCount,
-                  onOpen: () => this.onOpenList(l.id)
+                  // 微软内置清单（「任务」等）与试删被拒的清单不可删：删了会被系统重建
+                  deletable: this.deletableIds.indexOf(l.id) >= 0,
+                  onOpen: () => this.onOpenList(l.id),
+                  onDelete: () => this.confirmDelete(l)
                 })
               }, (l: TodoListRow) => `${l.id}_${l.activeCount}_${l.dueSoonCount}`)
             }

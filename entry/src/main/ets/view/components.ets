@@ -1,4 +1,4 @@
-import { display } from '@kit.ArkUI';
+import { display, window } from '@kit.ArkUI';
 import { TimeUtil } from '../util/TimeUtil';
 import { RecurUtil } from '../util/RecurUtil';
 import { TaskDraft, TaskStep } from '../model/TodoModels';
@@ -87,6 +87,34 @@ export function headerRightPad(atomicBarRight: number): number {
   return atomicBarRight > 16 ? atomicBarRight : 16;
 }
 
+/**
+ * 清单删除的二次确认（清单页与清单详情共用，避免两处文案走样）。
+ *
+ * 文案必须点明两件事：会连带删掉清单内的任务；删了还能在回收站里找回。
+ * 只写「确定删除吗」的确认框，用户事后发现任务一起没了会直接卸载。
+ */
+export function confirmDeleteList(ui: UIContext, displayName: string, taskCount: number,
+  onConfirm: () => void): void {
+  const taskPart: string = taskCount > 0 ? `清单内的 ${taskCount} 个任务会一并删除` : '清单内暂无任务';
+  ui.showAlertDialog({
+    title: `删除「${displayName}」`,
+    message: `${taskPart}，删除后可在「回收站」里恢复（保留 30 天）。`,
+    autoCancel: true,
+    primaryButton: {
+      value: '取消',
+      action: () => {
+      }
+    },
+    secondaryButton: {
+      value: '删除',
+      fontColor: DANGER,
+      action: () => {
+        onConfirm();
+      }
+    }
+  });
+}
+
 /** 页面顶部标题栏（元服务统一轻量标题，不做沉浸式复杂动效） */
 @Component
 export struct PageTitle {
@@ -118,20 +146,37 @@ export struct PageTitle {
   }
 
   build() {
-    Row({ space: 10 }) {
+    // 布局意图：标题 —— 8vp —— 右侧动作，**其后由 Blank() 吃掉剩余宽度**。
+    //
+    // 这里刻意**不给标题 Column 加 layoutWeight(1)**：layoutWeight 会先量算动作文字、
+    // 再把剩余空间全部分给标题，结果动作被推到内容的右端，紧挨元服务胶囊，
+    // 视觉上就是「标题 ………… 同步｜[胶囊]」，用户普遍觉得是「同步和胶囊挤在一起」。
+    //
+    // 现在的做法是让右侧动作紧跟标题，剩余空隙由末尾的 Blank() 承担；
+    // 同时给标题一个最大宽度上限，标题较长时自行省略号截断，
+    // 保证动作永远不会被长标题顶出去。
+    //
+    // 胶囊避让仍然由 Row 的右侧 padding（headerRightPad）负责 ——
+    // 无论几个孩子、多长标题，内容区右边界都在胶囊之前，动作不会进入胶囊区域。
+    Row({ space: 8 }) {
       Column({ space: 2 }) {
         Text(this.title)
           .fontSize(24)
           .fontWeight(FontWeight.Bold)
           .fontColor($r('sys.color.font_primary'))
+          .maxLines(1)
+          .textOverflow({ overflow: TextOverflow.Ellipsis })
         if (this.subtitle.length > 0) {
           Text(this.subtitle)
             .fontSize(12)
             .fontColor($r('sys.color.font_secondary'))
+            .maxLines(1)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
         }
       }
       .alignItems(HorizontalAlign.Start)
-      .layoutWeight(1)
+      // 上限给到 62%：标题再长也只占这一档宽度，「同步」始终留在标题右侧且不出屏。
+      .constraintSize({ maxWidth: '62%' })
 
       if (this.action.length > 0) {
         Text(this.action)
@@ -141,6 +186,9 @@ export struct PageTitle {
           .padding({ left: 12, right: 4, top: 6, bottom: 6 })
           .onClick(() => this.onAction())
       }
+
+      // 吃掉标题右侧的剩余空间，使「同步」停在标题旁边而不是被推到了栏尾。
+      Blank()
     }
     .width('100%')
     .alignItems(VerticalAlign.Center)
@@ -283,53 +331,93 @@ export struct SwitchRow {
   }
 }
 
-/** 清单卡片（图标 + 名称 + 临近徽标 + 未完成数） */
+/**
+ * 清单卡片的行高（图标 32 + 上下 padding 8×2 = 48）。
+ *
+ * **必须写成确定值，不能再退回 `height('100%')`**：本卡片渲染在 `ListsView` 的
+ * `Scroll → Column` 里，而 Scroll 的内容高度本身由子项决定。此时子项再取
+ * `height('100%')`，百分比会向上求值到 Scroll 的可用高度（≈整屏高），
+ * 结果是每条清单都把自己撑成一屏高，一屏只剩一条、列表还滚不动。
+ * 父子都给确定高度后，行高才能按内容自然收敛。
+ */
+const LIST_CARD_H: number = 48;
+
+/**
+ * 清单卡片（图标 + 名称 + 临近徽标 + 未完成数）。
+ *
+ * V1.1.0 起可带删除入口：微软知名清单（如「任务」）不显示，
+ * 因为它在微软侧不可删，删了下一次同步又被系统重建，用户只会看到「删了又出现」。
+ */
 @Component
 export struct ListCard {
   @Prop displayName: string;
   @Prop activeCount: number;
   @Prop dueSoonCount: number;
+  /** 是否展示删除入口（知名清单传 false） */
+  @Prop deletable: boolean = false;
   onOpen: () => void = () => {
+  };
+  onDelete: () => void = () => {
   };
 
   build() {
-    Row({ space: 12 }) {
-      Text(this.displayName.length > 0 ? this.displayName.substring(0, 1) : '·')
-        .fontSize(16)
-        .fontWeight(FontWeight.Bold)
-        .fontColor(Color.White)
-        .width(38)
-        .height(38)
-        .textAlign(TextAlign.Center)
-        .borderRadius(12)
-        .backgroundColor(BRAND)
-      Text(this.displayName)
-        .fontSize(16)
-        .fontWeight(FontWeight.Medium)
-        .fontColor($r('sys.color.font_primary'))
-        .maxLines(1)
-        .textOverflow({ overflow: TextOverflow.Ellipsis })
-        .layoutWeight(1)
-      if (this.dueSoonCount > 0) {
-        Text(`${this.dueSoonCount} 临近`)
+    Row({ space: 8 }) {
+      // 点击区只包住「除删除键以外的整块」：ArkUI 的 ClickEvent 没有 stopPropagation，
+      // 若把 onClick 挂到最外层，点「删除」会顺带把清单打开。
+      Row({ space: 12 }) {
+        Text(this.displayName.length > 0 ? this.displayName.substring(0, 1) : '·')
+          .fontSize(14)
+          .fontWeight(FontWeight.Bold)
+          .fontColor(Color.White)
+          .width(32)
+          .height(32)
+          .textAlign(TextAlign.Center)
+          .borderRadius(10)
+          .backgroundColor(BRAND)
+        Text(this.displayName)
+          .fontSize(16)
+          .fontWeight(FontWeight.Medium)
+          .fontColor($r('sys.color.font_primary'))
+          .maxLines(1)
+          .textOverflow({ overflow: TextOverflow.Ellipsis })
+          .layoutWeight(1)
+        if (this.dueSoonCount > 0) {
+          Text(`${this.dueSoonCount} 临近`)
+            .fontSize(12)
+            .fontColor(TEXT_DANGER)
+            .padding({ left: 8, right: 8, top: 2, bottom: 2 })
+            .borderRadius(999)
+            .backgroundColor(TINT_DANGER)
+        }
+        Text(`${this.activeCount} 未完成`)
+          .fontSize(13)
+          .fontColor($r('sys.color.font_secondary'))
+        Text('›')
+          .fontSize(18)
+          .fontColor($r('sys.color.font_tertiary'))
+      }
+      .layoutWeight(1)
+      // 点击区铺满整卡（父 Row 已有确定高度，'100%' 安全解析为 LIST_CARD_H）
+      .height('100%')
+      .onClick(() => this.onOpen())
+
+      if (this.deletable) {
+        Text('删除')
           .fontSize(12)
           .fontColor(TEXT_DANGER)
-          .padding({ left: 8, right: 8, top: 2, bottom: 2 })
+          .padding({ left: 9, right: 9, top: 3, bottom: 3 })
           .borderRadius(999)
           .backgroundColor(TINT_DANGER)
+          .onClick(() => this.onDelete())
       }
-      Text(`${this.activeCount} 未完成`)
-        .fontSize(13)
-        .fontColor($r('sys.color.font_secondary'))
-      Text('›')
-        .fontSize(18)
-        .fontColor($r('sys.color.font_tertiary'))
     }
     .width('100%')
-    .padding({ left: 16, right: 14, top: 12, bottom: 12 })
-    .borderRadius(16)
+    // 行高固定为 LIST_CARD_H：紧凑排版（V1.1.0 前上下各 12vp、行高 62vp，一屏放不下几条）
+    // 的同时，父高度确定，内层 '100%' 不会向上溢出成整屏。
+    .height(LIST_CARD_H)
+    .padding({ left: 16, right: 14, top: 8, bottom: 8 })
+    .borderRadius(14)
     .backgroundColor($r('sys.color.comp_background_list_card'))
-    .onClick(() => this.onOpen())
   }
 }
 
@@ -459,23 +547,44 @@ export struct TaskRow {
   }
 }
 
-/** 任务编辑弹窗回调载荷 */
+/**
+ * 任务编辑弹窗回调载荷。
+ *
+ * `listId` 只在新建时有意义（用户选的目标清单；为空表示调用方没提供候选清单，
+ * 由调用方自己兜底）。编辑时原任务不会被搬到别的清单——元服务不含跨清单移动，
+ * 这里传回的 listId 与任务当前所属清单一致，调用方忽略即可。
+ */
 export interface TaskEditResult {
   /** 空串=新建 */
   taskId: string;
   draft: TaskDraft;
+  /** 新建时的目标清单 id；'' = 调用方未提供候选清单 */
+  listId: string;
 }
 
 /**
- * 任务编辑弹窗（元服务轻量口径：标题/截止/截止时刻/优先级/重复/备注/步骤/我的一天/日历投影）。
- * 不提供提醒时刻设置——元服务不做独立软件提醒体系，只借助系统日历的日程提醒。
+ * 任务编辑弹窗（元服务轻量口径：清单/标题/截止/截止时刻/优先级/重复/提醒/备注/步骤/我的一天/日历投影）。
+ * 提醒走微软侧的 reminderDateTime（本地提醒由系统日历投影承担），弹窗内只做「开关 + 提前量」，
+ * 折算成绝对时刻后随任务一起推给微软，与编辑既有任务时看到的是同一套控件。
  */
 @CustomDialog
 export struct TaskEditDialog {
   controller?: CustomDialogController;
   /** 编辑已有任务时传入原始 id；新建时为空串 */
   @Prop taskId: string = '';
+  /** 展示用清单名（标题栏「新建任务 · 清单名」，编辑时无意义） */
   @Prop listName: string = '';
+  /**
+   * 新建时可选的目标清单**显示名**（下拉文案），与 listIds 同下标一一对应。
+   * 长度为 0 时不渲染「目标清单」整行，由调用方自己决定落在哪。
+   */
+  @Prop listNames: string[] = [];
+  /** 与 listNames 同下标的清单 id；长度必须与 listNames 相等 */
+  @Prop listIds: string[] = [];
+  /** 新建时的目标清单 id；空串 = 取 listIds 首项 */
+  @Prop initListId: string = '';
+  /** 已存在任务的提醒时刻（UTC 毫秒），用于回填「提醒」开关与提前量；0 = 无提醒 */
+  @Prop initRemindMs: number = 0;
   @Prop initTitle: string = '';
   @Prop initDueMs: number = 0;
   @Prop initDueMin: number = -1;
@@ -493,14 +602,20 @@ export struct TaskEditDialog {
   @State title: string = '';
   @State dueMs: number = 0;
   @State dueMin: number = -1;
+  /** 软键盘高度（vp），0 = 未弹出；由 watchKeyboard 订阅 window 事件回填 */
+  @State kbVp: number = 0;
+  /** keyboardHeightChange 回调句柄，关闭弹窗时要 off 掉，避免浮层销毁后仍回调 */
+  private kbCb?: (h: number) => void;
   @State priority: number = 1;
   @State recurIdx: number = 0;
+  @State listId: string = '';
+  @State remindOn: boolean = false;
+  /** 提醒提前量（分钟）：0=准时；选项与 REMIND_AHEAD 一致 */
+  @State remindAhead: number = 15;
   @State notes: string = '';
   @State stepText: string = '';
   @State myDay: boolean = false;
   @State calOn: boolean = true;
-  @State showDatePicker: boolean = false;
-  @State showTimePicker: boolean = false;
   /**
    * 顶部状态栏/挖孔避让高度（px），由 EntryAbility 在沉浸式全屏下上报（口径同 PageTitle）。
    *
@@ -513,6 +628,10 @@ export struct TaskEditDialog {
   @StorageProp('statusBarHeight') statusBarHeight: number = 0;
 
   private static readonly PRIOS: number[] = [0, 1, 2];
+  /** 提醒提前量候选（分钟）：0 表示截止时刻准时提醒 */
+  private static readonly REMIND_AHEAD: number[] = [0, 5, 10, 15, 30, 60];
+  private static readonly REMIND_LABELS: string[] =
+    ['准时', '提前 5 分钟', '提前 10 分钟', '提前 15 分钟', '提前 30 分钟', '提前 1 小时'];
   private pickedDate: Date = new Date();
 
   /**
@@ -543,11 +662,69 @@ export struct TaskEditDialog {
       const screenVp = ctx.px2vp(display.getDefaultDisplaySync().height);
       // 12(上留白) + 20(下留白) + 46(标题行) + 12(标题下间距) + 14(按钮上间距) + 40(按钮行)
       const reserved = this.statusInset() + 12 + 20 + 46 + 12 + 14 + 40;
-      const h = screenVp - reserved;
-      return h > 240 ? h : 240;
+      let h: number = screenVp - reserved;
+      // 键盘弹出：浮层本身已经被系统压到键盘上方，但上面这一版还是按「整屏」算上限，
+      // 结果 Scroll 顶着旧上限、把「取消 / 创建」整行挤到键盘底下 —— 真机实测
+      // （2026-09-26，设备 3KQYD24A23201463）弹窗里根本点不到创建键。
+      // 可用高度要再扣掉键盘，Scroll 才会在键盘出现时自动让出空间。
+      if (this.kbVp > 0) {
+        h = (screenVp - this.statusInset() - this.kbVp) - (reserved - this.statusInset());
+      }
+      return h > 200 ? h : 200;
     } catch (e) {
       return 400;
     }
+  }
+
+  /**
+   * 监听软键盘高度（vp）。键盘弹起时回调一次，收起时再回调一次（0）。
+   *
+   * 用 window 的 keyboardHeightChange 而不是自己估算：各机型/输入法键盘高度差很多，
+   * 估出来的值在部分机型上仍然会遮住底部按钮。订阅失败（非全屏窗口 / 元服务宿主
+   * 拿不到窗口）时静默降级为「不避让」，行为与改版前一致。
+   */
+  private watchKeyboard(): void {
+    try {
+      const host = this.getUIContext().getHostContext();
+      if (host === undefined || host === null) {
+        return;
+      }
+      window.getLastWindow(host).then((win: window.Window) => {
+        this.kbCb = (h: number) => {
+          this.kbVp = this.getUIContext().px2vp(h);
+        };
+        try {
+          win.on('keyboardHeightChange', this.kbCb);
+        } catch (e) {
+          this.kbVp = 0;
+        }
+      }).catch(() => {
+        this.kbVp = 0;
+      });
+    } catch (e) {
+      this.kbVp = 0;
+    }
+  }
+
+  private unwatchKeyboard(): void {
+    if (this.kbCb === undefined) {
+      return;
+    }
+    try {
+      const host = this.getUIContext().getHostContext();
+      if (host !== undefined && host !== null) {
+        window.getLastWindow(host).then((win: window.Window) => {
+          try {
+            win.off('keyboardHeightChange', this.kbCb);
+          } catch (e) {
+          }
+        }).catch(() => {
+        });
+      }
+    } catch (e) {
+    }
+    this.kbCb = undefined;
+    this.kbVp = 0;
   }
 
   aboutToAppear(): void {
@@ -561,6 +738,26 @@ export struct TaskEditDialog {
     this.myDay = this.initMyDay;
     this.calOn = this.initCalOn;
     this.pickedDate = new Date(this.initDueMs > 0 ? this.initDueMs : Date.now());
+
+    // 目标清单：调用方指定优先 → 候选首项 → 空（无候选时由调用方兜底）
+    if (this.initListId.length > 0) {
+      this.listId = this.initListId;
+    } else if (this.listIds.length > 0) {
+      this.listId = this.listIds[0];
+    } else {
+      this.listId = '';
+    }
+
+    // 提醒回填：有绝对时刻才点亮开关，提前量取最接近的候选（微软侧可能不是整分钟对齐）
+    this.remindOn = this.initRemindMs > 0;
+    this.remindAhead = TaskEditDialog.aheadOf(this.initRemindMs, this.dueMs, this.dueMin);
+
+    // 键盘避让：标题输入框一聚焦键盘就会弹起，订阅后才能把表单区让出相应高度
+    this.watchKeyboard();
+  }
+
+  aboutToDisappear(): void {
+    this.unwatchKeyboard();
   }
 
   private recurOptions(): SelectOption[] {
@@ -570,6 +767,104 @@ export struct TaskEditDialog {
       out.push(opt);
     }
     return out;
+  }
+
+  /**
+   * 目标清单下拉的选项（文案取 listNames，取值回落到同下标 listIds）。
+   * listNames 与 listIds 长度不一致时也不会崩，只是下标各自截断。
+   */
+  private listOptions(): SelectOption[] {
+    const out: SelectOption[] = [];
+    for (const name of this.listNames) {
+      out.push({ value: name });
+    }
+    return out;
+  }
+
+  /** 当前选中的清单下标（供 Select 回显）；找不到（清单已被删掉）时回落到首项 */
+  private listIdx(): number {
+    for (let i = 0; i < this.listIds.length; i++) {
+      if (this.listIds[i] === this.listId) {
+        return i;
+      }
+    }
+    return this.listIds.length > 0 ? 0 : -1;
+  }
+
+  /** 下拉当前显示的清单文案（下标越界返回空串） */
+  private listLabel(): string {
+    const i = this.listIdx();
+    return i >= 0 && i < this.listNames.length ? this.listNames[i] : '';
+  }
+
+  /** 提醒提前量的下拉选项 */
+  private static remindOptions(): SelectOption[] {
+    const out: SelectOption[] = [];
+    for (const label of TaskEditDialog.REMIND_LABELS) {
+      out.push({ value: label });
+    }
+    return out;
+  }
+
+  /** remindAhead 在 REMIND_AHEAD 中的下标；不在候选中时回落到「提前 15 分钟」那一项 */
+  private aheadIdx(): number {
+    for (let i = 0; i < TaskEditDialog.REMIND_AHEAD.length; i++) {
+      if (TaskEditDialog.REMIND_AHEAD[i] === this.remindAhead) {
+        return i;
+      }
+    }
+    for (let i = 0; i < TaskEditDialog.REMIND_AHEAD.length; i++) {
+      if (TaskEditDialog.REMIND_AHEAD[i] === 15) {
+        return i;
+      }
+    }
+    return 0;
+  }
+
+  /**
+   * 「提醒时刻 = 截止时刻 − 提前量」的折算，供 buildDraft 填 remindMs。
+   *
+   * 边界：
+   * - 没开提醒 / 没设截止日期 → 0（无锚点，提醒无从谈起，推给微软也是废字段）；
+   * - 全天任务 dueMin 为 -1，锚点取当天 0 点，提前量照减；
+   * - 提前量吃掉了整个日期（折算结果早于 1970）→ 退化为 0，绝不把负数时间戳推给微软；
+   * - 折算结果与截止同刻或更晚 → 就地退到截止前 1 分钟（提醒必须早于截止，否则微软会忽略）。
+   */
+  private remindAt(): number {
+    if (!this.remindOn || this.dueMs <= 0) {
+      return 0;
+    }
+    const anchor: number = this.dueMs + (this.dueMin >= 0 ? this.dueMin : 0) * 60000;
+    const at: number = anchor - this.remindAhead * 60000;
+    if (at <= 0) {
+      return 0;
+    }
+    return at < anchor ? at : anchor - 60000;
+  }
+
+  /**
+   * remindMs 反推提前量（用于编辑回填）：取与「截止 − 提醒」差值最接近的候选，
+   * 匹配不到（微软侧存的不是整分钟对齐值）时用 15 分钟。
+   */
+  private static aheadOf(remindMs: number, dueMs: number, dueMin: number): number {
+    if (remindMs <= 0 || dueMs <= 0) {
+      return 15;
+    }
+    const anchor: number = dueMs + (dueMin >= 0 ? dueMin : 0) * 60000;
+    const gapMin: number = (anchor - remindMs) / 60000;
+    if (gapMin <= 0) {
+      return 15;
+    }
+    let best: number = 15;
+    let bestGap: number = Math.abs(best - gapMin);
+    for (const a of TaskEditDialog.REMIND_AHEAD) {
+      const gap: number = Math.abs(a - gapMin);
+      if (gap < bestGap) {
+        best = a;
+        bestGap = gap;
+      }
+    }
+    return best;
   }
 
   private buildDraft(): TaskDraft {
@@ -590,9 +885,20 @@ export struct TaskEditDialog {
       calOn: this.calOn,
       myDay: this.myDay,
       priority: this.priority,
-      dueMin: this.dueMs > 0 ? this.dueMin : -1
+      dueMin: this.dueMs > 0 ? this.dueMin : -1,
+      remindMs: this.remindAt()
     };
     return out;
+  }
+
+  /**
+   * 表单是否填写完整（标题非空）。
+   *
+   * 校验只留在这一处：弹窗内「创建/保存」按钮据此置灰，调用方拿到结果后无需再判断。
+   * 其余字段都有合理默认值（无截止=不限时、优先级=中、不重复、不提醒），不强制填写。
+   */
+  private canSubmit(): boolean {
+    return this.title.trim().length > 0;
   }
 
   private dueLabel(): string {
@@ -623,6 +929,25 @@ export struct TaskEditDialog {
             .borderRadius(12)
             .backgroundColor(FILL_SOFT)
 
+          // 目标清单：只有调用方给了候选才出现（编辑已有任务时锁定为其所属清单，行本身不渲染）
+          if (this.listNames.length > 0) {
+            Row({ space: 10 }) {
+              Text('目标清单')
+                .fontSize(15)
+                .fontColor($r('sys.color.font_primary'))
+                .layoutWeight(1)
+              Select(this.listOptions())
+                .selected(this.listIdx())
+                .value(this.listLabel())
+                .onSelect((idx: number) => {
+                  if (idx >= 0 && idx < this.listIds.length) {
+                    this.listId = this.listIds[idx];
+                  }
+                })
+            }
+            .width('100%')
+          }
+
           Row({ space: 10 }) {
             Text('截止日期')
               .fontSize(15)
@@ -631,9 +956,9 @@ export struct TaskEditDialog {
             Text(this.dueLabel())
               .fontSize(14)
               .fontColor(this.dueMs > 0 ? BRAND : $r('sys.color.font_secondary'))
-              .onClick(() => {
-                this.showDatePicker = true;
-              })
+                .onClick(() => {
+                  this.pickDate();
+                })
             if (this.dueMs > 0) {
               Text('清除')
                 .fontSize(13)
@@ -657,7 +982,7 @@ export struct TaskEditDialog {
                 .fontSize(14)
                 .fontColor(this.dueMin >= 0 ? BRAND : $r('sys.color.font_secondary'))
                 .onClick(() => {
-                  this.showTimePicker = true;
+                  this.pickTime();
                 })
               if (this.dueMin >= 0) {
                 Text('改回全天')
@@ -670,6 +995,46 @@ export struct TaskEditDialog {
               }
             }
             .width('100%')
+
+            // 提醒依赖截止日期（没有锚点就算不出提前量），整块挂在 dueMs > 0 下
+            if (this.dueMs > 0) {
+              Row({ space: 10 }) {
+                Column({ space: 2 }) {
+                  Text('提醒')
+                    .fontSize(15)
+                    .fontColor($r('sys.color.font_primary'))
+                  Text('到点前由系统日历通知，需同时开启「投影到系统日历」')
+                    .fontSize(11)
+                    .fontColor($r('sys.color.font_tertiary'))
+                }
+                .alignItems(HorizontalAlign.Start)
+                .layoutWeight(1)
+                Toggle({ type: ToggleType.Switch, isOn: this.remindOn })
+                  .selectedColor(BRAND)
+                  .onChange((v: boolean) => {
+                    this.remindOn = v;
+                  })
+              }
+              .width('100%')
+
+              if (this.remindOn) {
+                Row({ space: 10 }) {
+                  Text('提前量')
+                    .fontSize(15)
+                    .fontColor($r('sys.color.font_primary'))
+                    .layoutWeight(1)
+                  Select(TaskEditDialog.remindOptions())
+                    .selected(this.aheadIdx())
+                    .value(TaskEditDialog.REMIND_LABELS[this.aheadIdx()])
+                    .onSelect((idx: number) => {
+                      if (idx >= 0 && idx < TaskEditDialog.REMIND_AHEAD.length) {
+                        this.remindAhead = TaskEditDialog.REMIND_AHEAD[idx];
+                      }
+                    })
+                }
+                .width('100%')
+              }
+            }
           }
 
           Row({ space: 8 }) {
@@ -778,11 +1143,15 @@ export struct TaskEditDialog {
           .onClick(() => this.controller?.close())
         Button(this.taskId.length > 0 ? '保存' : '创建')
           .backgroundColor(BRAND)
-          .enabled(this.title.trim().length > 0)
+          .enabled(this.canSubmit())
           .attributeModifier(DISABLED_BTN_MODIFIER)
           .layoutWeight(1)
           .onClick(() => {
-            const result: TaskEditResult = { taskId: this.taskId, draft: this.buildDraft() };
+            const result: TaskEditResult = {
+              taskId: this.taskId,
+              draft: this.buildDraft(),
+              listId: this.listId
+            };
             this.controller?.close();
             this.onConfirm(result);
           })
