@@ -190,6 +190,15 @@ struct Index {
       skipped = false;
     }
     AppStorage.setOrCreate('skipLogin', skipped);
+    // V1.1.0 清单回收站保留期清理：超过 30 天的清单连同其牵连的任务行一并物理删除
+    try {
+      const nl = await StoreService.cleanupExpiredTrashLists(this.ctx());
+      if (nl > 0) {
+        this.bumpData();
+      }
+    } catch (e) {
+      // 清理失败下次启动再试
+    }
     // 置位登录态会触发 onLoginChanged → afterLogin（含一次静默全量同步）
     this.loggedIn = hasToken;
     if (hasToken) {

@@ -3,12 +3,14 @@ import { fileIo as fs } from '@kit.CoreFileKit';
 import { common } from '@kit.AbilityKit';
 import { util } from '@kit.ArkTS';
 import { MsTodoList, MsTask, TodoListRow, TodoTaskRow, LocalTaskPatch, TaskDraft,
-  SyncLogRow, TodayOverview, BasicStats, ListStat,
+  SyncLogRow, TodayOverview, BasicStats, ListStat, TrashListRow,
   importanceFromPriority, priorityFromImportance,
   OP_NONE, OP_CREATE, OP_UPDATE, OP_DELETE } from '../model/TodoModels';
 import { ExportListRow } from '../model/HandoffModels';
 import { TimeUtil } from '../util/TimeUtil';
 import { RecurUtil, StepUtil } from '../util/RecurUtil';
+import { TaskDateClassifier, TaskDateAggregate,
+  TaskDateAggregateOptions } from '../util/TaskDateClassifier';
 
 /** meta 的 preferences 文件（键值对天然匹配 meta 表语义） */
 const PREF_META = 'todohub_atomic_meta';
@@ -19,12 +21,31 @@ const DATA_DIR = 'todohub_atomic';
 const F_LISTS = 'lists.json';
 const F_TASKS = 'tasks.json';
 const F_LOGS = 'logs.json';
+/**
+ * 清单回收站（V1.1.0 新增）。
+ * 与任务回收站同目录同机制，但语义不同：任务回收站恢复只需清 deletedAt；
+ * 清单在云端已被真删，恢复必须「重建清单 + 重建任务 + 重建 checklist」，
+ * 因此这里只存清单的元数据快照，任务行继续留在 tasks.json 里（带 trashListId）。
+ */
+const F_TRASH_LISTS = 'trash_lists.json';
 /** 文档格式版本，便于后续结构演进 */
 const DOC_V = 1;
 /** 同步日志最大保留条数，超出后淘汰最旧的 */
 const LOG_KEEP = 200;
 /** 回收站保留天数（与完整 App 同一口径）：超过即在下一次启动清理时彻底删除 */
 export const TRASH_KEEP_DAYS = 30;
+/**
+ * 今日事两个聚合开关的持久化键（元服务自身持久化，独立于设置页展示）。
+ * 存储约定与其它开关一致：'1' = 开启，其它任何值（含缺省）= 关闭，故默认为关。
+ */
+const KEY_AGG_TOMORROW = 'agg_tomorrow';
+const KEY_AGG_NO_TIME = 'agg_no_time';
+/**
+ * 「试删被云端拒绝」的清单 id 名单（JSON 数组）。
+ * 微软对个人账户不返回 wellKnownListName（见 isWellKnownList 注释），
+ * 这条名单是判定「内置清单不可删」的最后一道兜底。
+ */
+const KEY_PROTECTED_LISTS = 'protected_lists';
 
 /** 清单文档 */
 interface ListsDoc {
@@ -43,6 +64,31 @@ interface LogsDoc {
   v: number;
   nextId: number;
   logs: SyncLogRow[];
+}
+
+/** 清单回收站文档 */
+interface TrashListsDoc {
+  v: number;
+  lists: TrashListRow[];
+}
+
+/**
+ * 恢复一份清单的「本地计划」。
+ *
+ * 恢复不是「清 deletedAt」那样一个字段的事：旧清单在微软云端已经真删，本地也不能复用
+ * 旧 listId/taskId（复用会让云端出现两个同 id 资源，或同步时被对账逻辑判为待删）。
+ * 因此先在本地算出一套全新 id 的行（**尚未写入库**），等远端重建成功后由
+ * `commitRestoreList` 一次性提交；任何一步失败都不写入本地，回收站条目原样保留。
+ */
+export interface RestoreListPlan {
+  /** 重建后的新清单 id（不复用旧 id） */
+  newListId: string;
+  /** 重建后的清单名 */
+  newListName: string;
+  /** 重建后的新任务行（已换新 id，deletedAt/trashListId 已清零，pendingOp=create 待推送） */
+  tasks: TodoTaskRow[];
+  /** 与 tasks 一一对应的 checklist JSON（重建 checklist 用，顺序一致） */
+  checklists: string[];
 }
 
 /** 备份导入结果 */
@@ -93,6 +139,8 @@ export class StoreService {
   private static dataVersion: number = -1;
   private static lists: ExportListRow[] = [];
   private static tasks: TodoTaskRow[] = [];
+  /** 清单回收站（V1.1.0） */
+  private static trashLists: TrashListRow[] = [];
   private static logs: SyncLogRow[] = [];
   private static nextLogId: number = 1;
   /** meta 的内存副本；与三个 JSON 文档同属一份快照，随 data_version 一起刷新 */
@@ -255,6 +303,18 @@ export class StoreService {
     const logsText = StoreService.readText(ctx, F_LOGS);
     StoreService.logs = [];
     StoreService.nextLogId = 1;
+    const trashText = StoreService.readText(ctx, F_TRASH_LISTS);
+    StoreService.trashLists = [];
+    if (trashText.length > 0) {
+      try {
+        const doc = JSON.parse(trashText) as TrashListsDoc;
+        if (doc.lists !== undefined) {
+          StoreService.trashLists = doc.lists;
+        }
+      } catch (e) {
+        StoreService.trashLists = [];
+      }
+    }
     // 结构演进兜底：V1.0.0 起新增 deletedAt（回收站软删标记）。
     // 旧版 tasks.json 里没有该字段，JSON.parse 出来是 undefined —— 直接参与
     // `deletedAt > 0` 比较会得到不确定结果，也会污染导出/导入。
@@ -263,6 +323,21 @@ export class StoreService {
       const d = Number(t.deletedAt);
       if (Number.isNaN(d) || d < 0) {
         t.deletedAt = 0;
+      }
+    }
+    // V1.1.0 结构演进兜底：startMs / startMin / trashListId 三个后加字段。
+    // 旧数据与「由清单删除连带进回收站」的任务都可能缺，统一补齐，
+    // 否则 `startMs > 0` 会因 undefined 参与运算得到 NaN 而恒为假，
+    // 今日事分类器会把这类任务整体漏掉。
+    for (const t of StoreService.tasks) {
+      if (typeof t.startMs !== 'number' || Number.isNaN(t.startMs) || t.startMs < 0) {
+        t.startMs = 0;
+      }
+      if (typeof t.startMin !== 'number' || Number.isNaN(t.startMin) || t.startMin < -1) {
+        t.startMin = -1;
+      }
+      if (typeof t.trashListId !== 'string') {
+        t.trashListId = '';
       }
     }
     if (logsText.length > 0) {
@@ -341,6 +416,10 @@ export class StoreService {
     if (files.indexOf(F_TASKS) >= 0) {
       const doc: TasksDoc = { v: DOC_V, tasks: StoreService.tasks };
       StoreService.writeText(ctx, F_TASKS, JSON.stringify(doc));
+    }
+    if (files.indexOf(F_TRASH_LISTS) >= 0) {
+      const doc: TrashListsDoc = { v: DOC_V, lists: StoreService.trashLists };
+      StoreService.writeText(ctx, F_TRASH_LISTS, JSON.stringify(doc));
     }
     if (files.indexOf(F_LOGS) >= 0) {
       const doc: LogsDoc = { v: DOC_V, nextId: StoreService.nextLogId, logs: StoreService.logs };
@@ -463,7 +542,14 @@ export class StoreService {
 
   /* ---------------- 清单 ---------------- */
 
-  /** 全量替换微软侧清单 */
+  /**
+   * 同步远端清单。
+   *
+   * ⚠️ V1.1.0 起不再「全量覆盖本地」：远端清单表里不出现的本地清单必须原样保留。
+   * 否则一次同步就会把刚进回收站（云端已真删）的清单从本地抹掉 —— 用户还没来得及
+   * 点「恢复」数据就没了。仅本地存在的清单追加到末尾（position 顺延），
+   * 它们的命运交给 removeListsNotIn 与清单回收站规则裁决。
+   */
   static async replaceLists(ctx: common.Context, lists: MsTodoList[]): Promise<void> {
     await StoreService.ready(ctx);
     const next: ExportListRow[] = [];
@@ -476,8 +562,27 @@ export class StoreService {
         position: i
       });
     }
+    for (const l of StoreService.lists) {
+      if (StoreService.hasList(next, l.id)) {
+        continue;
+      }
+      const kept: ExportListRow = {
+        id: l.id, displayName: l.displayName, wellKnown: l.wellKnown,
+        isLocal: l.isLocal, position: next.length
+      };
+      next.push(kept);
+    }
     StoreService.lists = next;
     StoreService.mark(ctx, F_LISTS);
+  }
+
+  private static hasList(list: ExportListRow[], id: string): boolean {
+    for (const l of list) {
+      if (l.id === id) {
+        return true;
+      }
+    }
+    return false;
   }
 
   /** 远端创建清单成功后落库，排在列表末尾 */
@@ -499,16 +604,28 @@ export class StoreService {
     }
     const keptTasks: TodoTaskRow[] = [];
     for (const t of StoreService.tasks) {
-      if (keepIds.indexOf(t.listId) < 0) {
-        orphanTasks.push(t);
-      } else {
+      if (keepIds.indexOf(t.listId) >= 0) {
         keptTasks.push(t);
+        continue;
       }
+      // 回收站里的行一律不动：
+      // - trashListId 非空 = 因删除清单连带的任务，恢复清单时要按它整批搬回；
+      // - deletedAt > 0 = 用户单独删进任务回收站的任务，本该保留 30 天。
+      // 两者若在这里被当成「孤儿」清掉，用户还没来得及点恢复，数据就已经没了。
+      if (t.trashListId !== '' || t.deletedAt > 0) {
+        keptTasks.push(t);
+        continue;
+      }
+      orphanTasks.push(t);
     }
     StoreService.tasks = keptTasks;
     const keptLists: ExportListRow[] = [];
     for (const l of StoreService.lists) {
       if (keepIds.indexOf(l.id) >= 0) {
+        keptLists.push(l);
+      } else if (StoreService.isListInTrash(l.id)) {
+        // 回收站里的清单：云端已真删，本地这一行只是「墓碑」，绝不能顺手清掉，
+        // 否则用户还没点恢复，数据就已经永久消失。
         keptLists.push(l);
       }
     }
@@ -551,6 +668,316 @@ export class StoreService {
     return lists;
   }
 
+  /* ---------------- 清单回收站（V1.1.0） ---------------- */
+
+  private static indexOfTrashList(id: string): number {
+    for (let i = 0; i < StoreService.trashLists.length; i++) {
+      if (StoreService.trashLists[i].id === id) {
+        return i;
+      }
+    }
+    return -1;
+  }
+
+  /** 某清单当前是否在回收站中（同步对账据此跳过，避免误删墓碑） */
+  static isListInTrash(id: string): boolean {
+    return StoreService.indexOfTrashList(id) >= 0;
+  }
+
+  /** 回收站清单（新→旧） */
+  static async getTrashLists(ctx: common.Context): Promise<TrashListRow[]> {
+    await StoreService.ready(ctx);
+    const rows = StoreService.trashLists.slice();
+    rows.sort((a: TrashListRow, b: TrashListRow) => b.deletedAt - a.deletedAt);
+    return rows;
+  }
+
+  /**
+   * 删除清单 = **移入清单回收站**。
+   *
+   * ⚠️ 调用顺序是契约的一部分：**必须等 Graph 的 DELETE 成功返回后**再调本方法。
+   * 反过来（先删本地再调远端）会出现「远端还在、本地已无」的数据分裂，
+   * 下一轮同步拉取到远端清单后又会把它当新建清单加回来。
+   *
+   * 连带任务不单独进任务回收站：它们只打 deletedAt 并记 trashListId，
+   * 既不在「任务回收站」的恢复列表里（见 getTrashedTasks），
+   * 也不能再被推送 —— 所属清单在云端已经不存在。
+   */
+  /**
+   * 微软内置清单（「任务」「已标记为重要的邮件」等）不可删除。
+   *
+   * ⚠️ 判据**不能**只靠 `wellKnownListName`：真机实测（2026-09-26，设备 3KQYD24A23201463）
+   * 微软对个人账户的 `GET /me/todo/lists` **一律不返回该字段**，连内置的「任务」取回来的
+   * 也是空串 —— 单看这个字段会误判成「普通清单可删」，用户删掉「任务」后又被系统重建。
+   *
+   * 因此取三条判据的并集：
+   * 1. 云端 `wellKnownListName === 'default'` —— 万一接口将来补齐，这是最权威的口径；
+   * 2. 显示名命中已知内置清单名（中/英文常见值，平台本地化时在此扩展）；
+   * 3. 运行时「试删被云端拒绝」记入保护名单（`markProtectedList`）：用户在界面上点删除，
+   *    微软明确回 4xx，此时本地还没动过任何数据，把该 id 记下来，之后不再显示删除入口。
+   */
+  static async isWellKnownList(ctx: common.Context, listId: string): Promise<boolean> {
+    const idx = StoreService.indexOfList(listId);
+    const row = idx >= 0 ? StoreService.lists[idx] : null;
+    if (row === null) {
+      const ids = await StoreService.protectedListIds(ctx);
+      return ids.indexOf(listId) >= 0;
+    }
+    if (row.wellKnown === 'default') {
+      return true;
+    }
+    for (const name of StoreService.WELL_KNOWN_NAMES) {
+      if (row.displayName === name) {
+        return true;
+      }
+    }
+    const ids = await StoreService.protectedListIds(ctx);
+    return ids.indexOf(listId) >= 0;
+  }
+
+  /** 该清单在界面上是否允许出现删除入口 */
+  static async canDeleteList(ctx: common.Context, listId: string): Promise<boolean> {
+    return !(await StoreService.isWellKnownList(ctx, listId));
+  }
+
+  /** 「试删被拒」保护名单（meta 里存 JSON 数组） */
+  private static WELL_KNOWN_NAMES: string[] = ['任务', 'Tasks', 'Flagged Emails', '已标记为重要的邮件'];
+
+  /** 该清单 id 是否已在保护名单中 */
+  static async protectedListIds(ctx: common.Context): Promise<string[]> {
+    const raw = await StoreService.getMeta(ctx, KEY_PROTECTED_LISTS);
+    if (raw.length === 0) {
+      return [];
+    }
+    try {
+      const parsed: Object = JSON.parse(raw) as Object;
+      if (Array.isArray(parsed)) {
+        const out: string[] = [];
+        for (const item of parsed as Object[]) {
+          const text = String(item);
+          if (text.length > 0) {
+            out.push(text);
+          }
+        }
+        return out;
+      }
+    } catch (e) {
+      // 名单损坏就当空名单：云端已经拒绝过一次，宁可让用户再试也不该卡死
+    }
+    return [];
+  }
+
+  /**
+   * 把云端明确拒绝过的清单 id 记入保护名单。
+   * 只在「云端给出 4xx 业务拒绝」时调用 —— 网络错误/401 重登失败不该算拒绝，
+   * 否则一次断网就能把正常清单永久锁进黑名单。
+   */
+  static async markProtectedList(ctx: common.Context, listId: string): Promise<void> {
+    if (listId.length === 0) {
+      return;
+    }
+    const ids = await StoreService.protectedListIds(ctx);
+    for (const id of ids) {
+      if (id === listId) {
+        return;
+      }
+    }
+    ids.push(listId);
+    await StoreService.setMeta(ctx, KEY_PROTECTED_LISTS, JSON.stringify(ids));
+  }
+
+  static async softDeleteList(ctx: common.Context, listId: string): Promise<TrashListRow | null> {
+    await StoreService.ready(ctx);
+    const idx = StoreService.indexOfList(listId);
+    if (idx < 0) {
+      return null;
+    }
+    const row = StoreService.lists[idx];
+    // 「任务」等微软内置清单不允许删除：删了会在下一次同步被系统重建，
+    // 用户只会看到「删了又出现」。
+    if (await StoreService.isWellKnownList(ctx, listId)) {
+      return null;
+    }
+    const now = Date.now();
+    let taskCount = 0;
+    let activeCount = 0;
+    for (const t of StoreService.tasks) {
+      if (t.listId !== listId) {
+        continue;
+      }
+      taskCount++;
+      if (t.status !== 'completed') {
+        activeCount++;
+      }
+    }
+    const entry: TrashListRow = {
+      id: row.id,
+      displayName: row.displayName,
+      wellKnown: row.wellKnown,
+      deletedAt: now,
+      taskCount: taskCount,
+      activeCount: activeCount
+    };
+    for (const t of StoreService.tasks) {
+      if (t.listId !== listId) {
+        continue;
+      }
+      t.deletedAt = now;
+      t.trashListId = listId;
+      t.localEditedAt = now;
+      // 撤销待推送：清单在云端已不存在，再推 create/update 必然 404。
+      // 恢复清单时会以全新 id 重建并重新入队。
+      t.pendingOp = OP_NONE;
+    }
+    StoreService.lists.splice(idx, 1);
+    StoreService.trashLists.unshift(entry);
+    StoreService.mark(ctx, F_LISTS);
+    StoreService.mark(ctx, F_TASKS);
+    StoreService.mark(ctx, F_TRASH_LISTS);
+    StoreService.fireTaskDataChanged();
+    return entry;
+  }
+
+  /**
+   * 生成恢复清单的本地计划：**只算不写**。
+   *
+   * 每个字段都刻意「不复用旧值」—— 旧 listId / taskId 对应的云端资源已经随清单删除，
+   * 若拿旧 id 本地重建，同步对账会把它判成待删行再次抹掉，等于恢复了个寂寞。
+   * 调用方须先把 plan 推到远端（建清单 → 建任务 → 建 checklist），成功后
+   * 再 commitRestoreList；任一步失败就不写本地，回收站条目原样保留。
+   */
+  static async planRestoreList(ctx: common.Context, trashListId: string,
+    remoteListId: string = ''): Promise<RestoreListPlan | null> {
+    await StoreService.ready(ctx);
+    const idx = StoreService.indexOfTrashList(trashListId);
+    if (idx < 0) {
+      return null;
+    }
+    const entry = StoreService.trashLists[idx];
+    // 远清单已经在上一轮同步里真删了，恢复必须重新建一个：拿到远端 id 就用远端 id，
+    // 拿不到（创建失败前的兜底）才退回本地临时 id —— 但那种情况下调用方不会提交。
+    const newListId = remoteListId !== undefined && remoteListId !== null && remoteListId.length > 0
+      ? remoteListId : `local-${util.generateRandomUUID(true)}`;
+    const tasks: TodoTaskRow[] = [];
+    const checklists: string[] = [];
+    for (const t of StoreService.tasks) {
+      if (t.trashListId !== trashListId || t.deletedAt <= 0) {
+        continue;
+      }
+      const copy: TodoTaskRow = JSON.parse(JSON.stringify(t)) as TodoTaskRow;
+      copy.id = `local-${util.generateRandomUUID(true)}`;
+      copy.listId = newListId;
+      copy.listName = entry.displayName;
+      copy.deletedAt = 0;
+      copy.trashListId = '';
+      copy.localEditedAt = Date.now();
+      copy.createdAt = Date.now();
+      // 日历投影一并作废：旧 eventId 指向的日程随清单删除可能已被系统清理，
+      // 留着会污染日历回流 diff。
+      copy.eventId = 0;
+      copy.projTitle = '';
+      copy.projDueMs = 0;
+      copy.calHidden = 0;
+      // 这些任务在恢复过程中**已经**在远端建好了（由 ListTrashService 逐条 createTask），
+      // 因此不能挂待推送标记：否则会被同步队列当成新建再推一次，
+      // 行本身也会一直显示「同步中」的待推送态。
+      copy.pendingOp = OP_NONE;
+      tasks.push(copy);
+      checklists.push(copy.steps);
+    }
+    const plan: RestoreListPlan = {
+      newListId: newListId,
+      newListName: entry.displayName,
+      tasks: tasks,
+      checklists: checklists
+    };
+    return plan;
+  }
+
+  /**
+   * 提交恢复：**清单 + 任务一次性落地**，并清掉回收站条目。
+   * 旧墓碑行按 trashListId 精确丢弃（它们是计划里那些新行的前身），
+   * 用户在清单被删前**单独删除**的任务（trashListId===''）不受影响，仍留在任务回收站。
+   */
+  static async commitRestoreList(ctx: common.Context, trashListId: string,
+    plan: RestoreListPlan): Promise<void> {
+    await StoreService.ready(ctx);
+    const idx = StoreService.indexOfTrashList(trashListId);
+    if (idx < 0) {
+      return;
+    }
+    const kept: TodoTaskRow[] = [];
+    for (const t of StoreService.tasks) {
+      if (t.trashListId === trashListId && t.deletedAt > 0) {
+        continue;
+      }
+      kept.push(t);
+    }
+    for (const row of plan.tasks) {
+      if (StoreService.hasList(StoreService.lists, row.listId)) {
+        continue;
+      }
+      kept.push(row);
+    }
+    StoreService.tasks = kept;
+    if (!StoreService.hasList(StoreService.lists, plan.newListId)) {
+      StoreService.lists.push({
+        id: plan.newListId,
+        displayName: plan.newListName,
+        wellKnown: '',
+        isLocal: 0,
+        position: StoreService.lists.length
+      });
+    }
+    StoreService.trashLists.splice(idx, 1);
+    StoreService.mark(ctx, F_LISTS);
+    StoreService.mark(ctx, F_TASKS);
+    StoreService.mark(ctx, F_TRASH_LISTS);
+    StoreService.fireTaskDataChanged();
+  }
+
+  /** 彻底删除回收站中的清单：连带上记名的墓碑任务一并物理删行 */
+  static async purgeTrashList(ctx: common.Context, trashListId: string): Promise<void> {
+    await StoreService.ready(ctx);
+    const idx = StoreService.indexOfTrashList(trashListId);
+    if (idx < 0) {
+      return;
+    }
+    const kept: TodoTaskRow[] = [];
+    for (const t of StoreService.tasks) {
+      if (t.trashListId === trashListId && t.deletedAt > 0) {
+        continue;
+      }
+      kept.push(t);
+    }
+    StoreService.tasks = kept;
+    StoreService.trashLists.splice(idx, 1);
+    StoreService.mark(ctx, F_LISTS);
+    StoreService.mark(ctx, F_TASKS);
+    StoreService.mark(ctx, F_TRASH_LISTS);
+    StoreService.fireTaskDataChanged();
+  }
+
+  /** 启动清理：回收站里的清单超过 TRASH_KEEP_DAYS 天即彻底删除；返回清理条数 */
+  static async cleanupExpiredTrashLists(ctx: common.Context): Promise<number> {
+    await StoreService.ready(ctx);
+    const cutoff = Date.now() - TRASH_KEEP_DAYS * 86400000;
+    const expired: TrashListRow[] = [];
+    for (const l of StoreService.trashLists) {
+      if (l.deletedAt <= cutoff) {
+        expired.push(l);
+      }
+    }
+    for (const l of expired) {
+      await StoreService.purgeTrashList(ctx, l.id);
+    }
+    if (expired.length > 0) {
+      await StoreService.addLog(ctx, 'info',
+        `清单回收站自动清理 ${expired.length} 项（已超过 ${TRASH_KEEP_DAYS} 天）`);
+    }
+    return expired.length;
+  }
+
   /* ---------------- 任务 ---------------- */
 
   private static indexOfTask(id: string): number {
@@ -579,6 +1006,9 @@ export class StoreService {
         importance: t.importance ?? 'normal',
         dueMs: dueMs,
         dueMin: t.dueMin !== undefined ? t.dueMin : -1,
+        startMs: 0,
+        startMin: -1,
+        trashListId: '',
         lastModified: t.lastModifiedDateTime ?? '',
         eventId: 0,
         etag: t.etag ?? '',
@@ -770,8 +1200,68 @@ export class StoreService {
     return n;
   }
 
-  /** 今日事概览：今日截止、已逾期、我的一天（均只计未完成）+ 基础进度 */
-  static async getTodayOverview(ctx: common.Context): Promise<TodayOverview> {
+  /**
+   * 读取今日事聚合开关（持久化键 agg_tomorrow / agg_no_time）。
+   * 只在值为 '1' 时开启，故**默认为关**（旧版本没有这两个键，行为必须退化成关）。
+   */
+  static async isAggOn(ctx: common.Context, key: string): Promise<boolean> {
+    const v = await StoreService.getMeta(ctx, key);
+    return v === '1';
+  }
+
+  private static async todayOptions(ctx: common.Context): Promise<TaskDateAggregateOptions> {
+    const aggTomorrow = await StoreService.isAggOn(ctx, KEY_AGG_TOMORROW);
+    const aggNoTime = await StoreService.isAggOn(ctx, KEY_AGG_NO_TIME);
+    return {
+      includeOverdue: true,
+      includeMyDay: true,
+      includeTomorrow: aggTomorrow,
+      includeNoTime: aggNoTime
+    };
+  }
+
+  /**
+   * 今日事完整聚合（V1.1.0 起为唯一取数口径）。
+   *
+   * 旧实现只看 `dueMs <= 今日末`，会漏掉「只有开始日期/提醒落在今天」的任务，
+   * 也无法表达「聚合明日事」「聚合未设置时间任务」两个维度。这里统一走完整版
+   * TaskDateClassifier，两个开关只影响 `today` 这一路。
+   */
+  static async getTodayAggregate(ctx: common.Context): Promise<TaskDateAggregate> {
+    const all = await StoreService.getAllTasks(ctx);
+    const options = await StoreService.todayOptions(ctx);
+    return TaskDateClassifier.aggregate(all, Date.now(), options);
+  }
+
+  /**
+   * 今日事列表排序：有截止的按截止时间升序在前，无截止的垫底。
+   *
+   * 聚合器输出的顺序 = 数据文件里的物理顺序，而新建的任务是 push 到数组末尾的，
+   * 不排序时刚建好的任务会落在屏幕外，用户以为「没建上」（真机实测 2026-09-26 复现）。
+   * 就地排序并原样返回，调用方可以直接用返回值。
+   */
+  static sortToday(rows: TodoTaskRow[]): TodoTaskRow[] {
+    rows.sort((a: TodoTaskRow, b: TodoTaskRow) => {
+      const da = a.dueMs > 0 ? a.dueMs : Number.MAX_SAFE_INTEGER;
+      const db = b.dueMs > 0 ? b.dueMs : Number.MAX_SAFE_INTEGER;
+      return da - db;
+    });
+    return rows;
+  }
+
+  /** 今日事列表：完整版分类器聚合结果（已含开关并入的明日/无时间），按截止先后排好序 */
+  static async getTodayTasks(ctx: common.Context): Promise<TodoTaskRow[]> {
+    const agg = await StoreService.getTodayAggregate(ctx);
+    return StoreService.sortToday(agg.today.slice());
+  }
+
+  /**
+   * 今日顶部统计口径（V1.1.0 起独立于「聚合明日事 / 聚合未设置时间任务」两个开关）。
+   *
+   * 开关只决定列表里多显示哪些任务，不改变「今天要做多少」这个数字；
+   * 否则用户一开开关，顶部完成率就会莫名其妙翻倍。
+   */
+  static async getTodayStatScope(ctx: common.Context): Promise<TodayOverview> {
     const all = await StoreService.getAllTasks(ctx);
     const today = TimeUtil.dayStart(Date.now());
     let dueToday = 0;
@@ -780,7 +1270,8 @@ export class StoreService {
     let done = 0;
     let total = 0;
     for (const t of all) {
-      const inScope = t.myDay === 1 || (t.dueMs > 0 && t.dueMs <= today);
+      const inScope = t.myDay === 1 || TaskDateClassifier.matchesDay(t, today)
+        || TaskDateClassifier.isOverdue(t, today);
       if (!inScope) {
         continue;
       }
@@ -789,9 +1280,9 @@ export class StoreService {
         done++;
         continue;
       }
-      if (t.dueMs > 0 && t.dueMs < today) {
+      if (TaskDateClassifier.isOverdue(t, today)) {
         overdue++;
-      } else if (t.dueMs > 0 && t.dueMs === today) {
+      } else if (TaskDateClassifier.matchesDay(t, today)) {
         dueToday++;
       }
       if (t.myDay === 1) {
@@ -804,25 +1295,9 @@ export class StoreService {
     return overview;
   }
 
-  /** 今日事列表：今日截止 + 已逾期 + 我的一天（未完成优先，按截止日升序） */
-  static async getTodayTasks(ctx: common.Context): Promise<TodoTaskRow[]> {
-    const all = await StoreService.getAllTasks(ctx);
-    const today = TimeUtil.dayStart(Date.now());
-    const rows: TodoTaskRow[] = [];
-    for (const t of all) {
-      if (t.status === 'completed') {
-        continue;
-      }
-      if (t.myDay === 1 || (t.dueMs > 0 && t.dueMs <= today)) {
-        rows.push(t);
-      }
-    }
-    rows.sort((a: TodoTaskRow, b: TodoTaskRow) => {
-      const da = a.dueMs > 0 ? a.dueMs : Number.MAX_SAFE_INTEGER;
-      const db = b.dueMs > 0 ? b.dueMs : Number.MAX_SAFE_INTEGER;
-      return da - db;
-    });
-    return rows;
+  /** 今日事概览：今日截止、已逾期、我的一天（均只计未完成）+ 基础进度 */
+  static async getTodayOverview(ctx: common.Context): Promise<TodayOverview> {
+    return StoreService.getTodayStatScope(ctx);
   }
 
   /** 基础统计：全部/待完成/已完成、完成率、按清单分布（无每周回顾、趋势与激励） */
@@ -896,6 +1371,9 @@ export class StoreService {
       importance: importanceFromPriority(draft.priority !== undefined ? draft.priority : 1),
       dueMs: draft.dueMs,
       dueMin: draft.dueMin !== undefined ? draft.dueMin : -1,
+      startMs: 0,
+      startMin: -1,
+      trashListId: '',
       lastModified: '',
       eventId: 0,
       etag: '',
@@ -911,7 +1389,9 @@ export class StoreService {
       myDay: draft.myDay ? 1 : 0,
       calOn: draft.calOn ? 1 : 0,
       completedAt: 0,
-      remindMs: 0,
+      // 表单里的提醒时刻要原样落库：SyncEngine 推新建时会把它带进 GraphService.createTask
+      // 的 reminderDateTime，这里写 0 的话整条链路（本地→微软→回流）都会丢提醒。
+      remindMs: draft.remindMs !== undefined ? draft.remindMs : 0,
       deletedAt: 0
     };
     StoreService.tasks.push(row);
@@ -1035,7 +1515,9 @@ export class StoreService {
     await StoreService.ready(ctx);
     const rows: TodoTaskRow[] = [];
     for (const t of StoreService.tasks) {
-      if (t.deletedAt > 0 && t.pendingOp !== OP_DELETE) {
+      // trashListId 非空 = 因「删除清单」连带进来的任务：恢复清单时整批搬回，
+      // 不允许单独恢复，因此不出现在这个列表里。
+      if (t.deletedAt > 0 && t.trashListId === '' && t.pendingOp !== OP_DELETE) {
         rows.push(t);
       }
     }
@@ -1210,6 +1692,7 @@ export class StoreService {
     await StoreService.ready(ctx);
     StoreService.lists = [];
     StoreService.tasks = [];
+    StoreService.trashLists = [];
     StoreService.logs = [];
     StoreService.nextLogId = 1;
     try {
@@ -1225,6 +1708,8 @@ export class StoreService {
     StoreService.lastCheckMs = Date.now();
     StoreService.writeText(ctx, F_LISTS, JSON.stringify({ v: DOC_V, lists: [] } as ListsDoc));
     StoreService.writeText(ctx, F_TASKS, JSON.stringify({ v: DOC_V, tasks: [] } as TasksDoc));
+    StoreService.writeText(ctx, F_TRASH_LISTS,
+      JSON.stringify({ v: DOC_V, lists: [] } as TrashListsDoc));
     StoreService.writeText(ctx, F_LOGS,
       JSON.stringify({ v: DOC_V, nextId: 1, logs: [] } as LogsDoc));
   }
@@ -1239,6 +1724,9 @@ export class StoreService {
     await StoreService.ready(ctx);
     const listsSnapshot = JSON.stringify(StoreService.lists);
     const tasksSnapshot = JSON.stringify(StoreService.tasks);
+    // 清单回收站一并纳入快照：恢复必须整体成功或整体回滚，
+    // 否则「导了新备份、回收站条目却还在」会让用户点恢复时拿到一份幽灵数据。
+    const trashSnapshot = JSON.stringify(StoreService.trashLists);
     let addedLists = 0;
     let addedTasks = 0;
     let updatedTasks = 0;
@@ -1247,6 +1735,7 @@ export class StoreService {
       if (replace) {
         StoreService.tasks = [];
         StoreService.lists = [];
+        StoreService.trashLists = [];
       }
       for (const l of lists) {
         const idx = StoreService.indexOfList(l.id);
@@ -1289,6 +1778,7 @@ export class StoreService {
     } catch (e) {
       StoreService.lists = JSON.parse(listsSnapshot) as ExportListRow[];
       StoreService.tasks = JSON.parse(tasksSnapshot) as TodoTaskRow[];
+      StoreService.trashLists = JSON.parse(trashSnapshot) as TrashListRow[];
       throw e as Error;
     }
     StoreService.mark(ctx, F_LISTS);
@@ -1334,7 +1824,8 @@ export function rowToDraft(t: TodoTaskRow): TaskDraft {
     calOn: t.calOn === 1,
     myDay: t.myDay === 1,
     priority: priorityFromImportance(t.importance),
-    dueMin: t.dueMin !== undefined ? t.dueMin : -1
+    dueMin: t.dueMin !== undefined ? t.dueMin : -1,
+    remindMs: t.remindMs !== undefined ? t.remindMs : 0
   };
   return draft;
 }
