@@ -163,6 +163,10 @@ export class TransferService {
       importance: String(o['importance'] ?? 'normal'),
       dueMs: TransferService.numOf(o, 'dueMs', 0),
       dueMin: TransferService.numOf(o, 'dueMin', -1),
+      // V1.1.0 三个后加字段：旧备份没有，按「未设置 / 非清单删除连带」兜底
+      startMs: TransferService.numOf(o, 'startMs', 0),
+      startMin: TransferService.numOf(o, 'startMin', -1),
+      trashListId: String(o['trashListId'] ?? ''),
       lastModified: String(o['lastModified'] ?? ''),
       eventId: 0,
       etag: '',

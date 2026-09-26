@@ -106,6 +106,14 @@ export interface TaskDraft {
   priority: number;
   /** 截止时刻（当日分钟数 0..1439；-1=全天无具体时刻） */
   dueMin: number;
+  /**
+   * 提醒触发时刻（UTC 毫秒；0=不提醒）。
+   *
+   * V1.1.0 补上：此前 TaskDraft 没有该字段，本地新建的任务提醒恒为 0，
+   * 编辑弹窗也读不到提醒（只能由 Graph 回声回填）。表单里的「提醒」开关与提前量
+   * 在弹窗内就折算成这一刻，调用方无需理解规则。
+   */
+  remindMs: number;
 }
 
 export function emptyDraft(): TaskDraft {
@@ -113,7 +121,7 @@ export function emptyDraft(): TaskDraft {
   const draft: TaskDraft = {
     title: '', dueMs: 0, recur: '', notes: '',
     steps: steps, calOn: true, myDay: false,
-    priority: 1, dueMin: -1
+    priority: 1, dueMin: -1, remindMs: 0
   };
   return draft;
 }
@@ -151,6 +159,22 @@ export interface TodoTaskRow {
   dueMs: number;
   /** 截止时刻（当日分钟数 0..1439；-1=全天无具体时刻） */
   dueMin: number;
+  /**
+   * 开始日期当日零点的本地毫秒时间戳；0 = 未设置。
+   *
+   * V1.1.0 新增：完整版 TaskDateClassifier 用 start 参与「今天/明天/无时间」归属，
+   * 旧数据没有该字段，装载时兜底为 0（见 StoreService.loadInternal）。
+   */
+  startMs: number;
+  /** 开始时刻（当日分钟数 0..1439；-1=全天未设置）。旧数据兜底 -1 */
+  startMin: number;
+  /**
+   * 因「删除清单」而进入回收站时所记的原 listId；'' 表示这不是清单删除的连带行。
+   *
+   * V1.1.0 新增：恢复清单时按此整批搬回；这类任务**禁止单独恢复**，
+   * 因此不出现在任务回收站的恢复列表里（见 StoreService.trashTaskIdsOf）。
+   */
+  trashListId: string;
   lastModified: string;
   /** 对应系统日历事件 id；0 表示尚未写入 */
   eventId: number;
@@ -190,6 +214,30 @@ export interface TodoTaskRow {
    * ⚠️ 旧版 tasks.json 没有该字段，装载时必须兜底为 0（见 StoreService.loadInternal）。
    */
   deletedAt: number;
+}
+
+/**
+ * 回收站中的清单行（V1.1.0 新增「清单回收站」）。
+ *
+ * ⚠️ 与任务回收站语义不同：任务回收站恢复只需清除 deletedAt；清单回收站**不能**那样做，
+ * 因为清单在微软云端已被真删，清除 deletedAt 只会得到一个云端不存在、同步时会被重新创建的
+ * 「影子清单」，且随任务一起丢失历史。清单恢复必须走「重新创建清单 → 重建任务 →
+ * 重建 checklist → 本地 ID 重映射」的完整事务（见 ListTrashService）。
+ *
+ * 连带任务不进本结构：它们在 tasks.json 里以 deletedAt>0 && trashListId!=='' 存在，
+ * 恢复时按 trashListId 整批搬回并换新 id（任务不复用旧 taskId，与清单同理）。
+ */
+export interface TrashListRow {
+  /** 原清单 id（恢复时**不会**复用，只会用于关联连带任务） */
+  id: string;
+  displayName: string;
+  wellKnown: string;
+  /** 软删时刻（毫秒）；用于 30 天清理与倒序展示 */
+  deletedAt: number;
+  /** 删除时该清单下的任务数（含已完成），展示用 */
+  taskCount: number;
+  /** 删除时未完成任务数，展示用 */
+  activeCount: number;
 }
 
 /** 一次同步的结果摘要 */
