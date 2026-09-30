@@ -47,6 +47,30 @@ const KEY_AGG_NO_TIME = 'agg_no_time';
  */
 const KEY_PROTECTED_LISTS = 'protected_lists';
 
+/**
+ * V1.1.1 重复任务「已完成实例」历史行 id 前缀：`recurinst:<系列行 id>:<该期自然日毫秒>`。
+ * 历史行是纯本机的完成记录（不动微软侧、不进推送队列、不投影日历），
+ * 语义与完整 App 0.7.5 的 `recurinst:` 行一致。
+ */
+const RECUR_INST_PREFIX = 'recurinst:';
+/** meta 键前缀：`recur_done_push:<系列行 id>` = 本机已完成、待下发给微软的期次（自然日毫秒 JSON 数组） */
+const RECUR_DONE_PUSH_PREFIX = 'recur_done_push:';
+/** meta 键前缀：`recur_snapshot:<系列行 id>` = 完成瞬间保存的原状态（取消完成恢复用） */
+const RECUR_SNAPSHOT_PREFIX = 'recur_snapshot:';
+/** meta 键前缀：`recur_user_edit:<行 id>` = 用户显式改过重复规则（允许向微软下发 recurrence） */
+const RECUR_USER_EDIT_PREFIX = 'recur_user_edit:';
+/** 待下发完成期次登记上限（App 同款）：防无限膨胀，超出淘汰最旧 */
+const RECUR_DONE_PUSH_MAX = 32;
+/** 每个系列保留的完成历史行上限 */
+const RECUR_INST_KEEP = 50;
+
+/** 重复规则完成快照（取消完成时恢复 dueMs/dueMin/remindMs） */
+interface RecurSnapshot {
+  dueMs: number;
+  dueMin: number;
+  remindMs: number;
+}
+
 /** 清单文档 */
 interface ListsDoc {
   v: number;
@@ -338,6 +362,13 @@ export class StoreService {
       }
       if (typeof t.trashListId !== 'string') {
         t.trashListId = '';
+      }
+    }
+    // V1.1.1 结构演进兜底：recurDone（系列已完成期数）。旧数据缺失 → 0，
+    // 否则 undefined 参与 `count - recurDone` 运算得到 NaN，剩余次数显示与耗尽判定全部失效。
+    for (const t of StoreService.tasks) {
+      if (typeof t.recurDone !== 'number' || Number.isNaN(t.recurDone) || t.recurDone < 0) {
+        t.recurDone = 0;
       }
     }
     if (logsText.length > 0) {
@@ -994,7 +1025,10 @@ export class StoreService {
     t: MsTask, clearPending: boolean): Promise<void> {
     await StoreService.ready(ctx);
     const dueMs = TimeUtil.dueMsFromGraph(t.dueDateTime);
-    const recur = RecurUtil.ruleFromGraph(t.recurType ?? '', t.recurInterval ?? 1, t.recurDays ?? []);
+    // V1.1.1：absoluteMonthly/relativeMonthly/absoluteYearly/relativeYearly 及结束条件一并映射，
+    // 不再因 Graph 返回绝对类型而把月/年重复任务落成「不重复」
+    const recur = RecurUtil.ruleFromGraph(t.recurType ?? '', t.recurInterval ?? 1, t.recurDays ?? [],
+      t.recurRangeType ?? '', t.recurCount ?? 0, t.recurUntil ?? '');
     const idx = StoreService.indexOfTask(t.id);
     if (idx < 0) {
       const row: TodoTaskRow = {
@@ -1021,6 +1055,7 @@ export class StoreService {
         notes: t.bodyContent ?? '',
         steps: t.steps !== undefined ? StepUtil.encode(t.steps) : '[]',
         recur: recur,
+        recurDone: 0,
         myDay: 0,
         calOn: 1,
         completedAt: t.status === 'completed'
@@ -1036,14 +1071,19 @@ export class StoreService {
     existing.listId = listId;
     existing.listName = listName;
     existing.title = t.title;
-    existing.status = t.status;
     existing.importance = t.importance ?? existing.importance;
-    existing.dueMs = dueMs;
-    existing.dueMin = t.dueMin !== undefined ? t.dueMin : existing.dueMin;
     existing.lastModified = t.lastModifiedDateTime ?? existing.lastModified;
     existing.etag = t.etag ?? existing.etag;
+    // V1.1.1 拉取守卫（对照 App 0.7.5「不倒退不清空」）：
+    // 服务端拆分回声 = 远端已完成、已无 recurrence，而本机这条系列行还停在「下一期未完成」。
+    // 这是「本机刚勾选完成」的正常回声，绝不能把系列行打回 completed（否则完成的期次又回来了）。
+    const echoCompleted = t.status === 'completed' && recur.length === 0
+      && existing.recur.length > 0 && existing.status !== 'completed';
+    if (!echoCompleted) {
+      existing.status = t.status;
+    }
     // 完成时刻兜底：远端新完成且本地无值 → 用远端最近修改时间近似
-    if (t.status === 'completed' && existing.completedAt <= 0) {
+    if (t.status === 'completed' && existing.completedAt <= 0 && !echoCompleted) {
       existing.completedAt = TimeUtil.parseMs(t.lastModifiedDateTime ?? '') || Date.now();
     }
     if (t.bodyContent !== undefined) {
@@ -1052,10 +1092,526 @@ export class StoreService {
     if (t.steps !== undefined) {
       existing.steps = StepUtil.encode(t.steps);
     }
-    existing.recur = recur;
+    if (recur.length > 0 && existing.recur.length > 0) {
+      // 双方都有规则：合并（结束条件以本机为真源），次数型用远端剩余期数校准 recurDone
+      const merged = StoreService.mergeRecurRule(existing.recur, recur);
+      const remoteParts = RecurUtil.decompose(recur);
+      const localParts = RecurUtil.decompose(merged);
+      if (localParts.endType === 'count' && remoteParts.endType === 'count') {
+        const done = localParts.count - remoteParts.count;
+        if (done > existing.recurDone) {
+          existing.recurDone = done;   // 另一台设备完成的期次在这里补计
+        }
+      }
+      existing.recur = merged;
+    } else if (recur.length === 0 && existing.recur.length > 0 && !echoCompleted) {
+      // 远端真的没有规则（用户在微软侧取消重复）才清空；回声路径绝不清
+      existing.recur = '';
+      existing.recurDone = 0;
+    } else if (existing.recur.length === 0 && recur.length > 0) {
+      existing.recur = recur;
+    }
+    // 期次不倒退：未完成的系列行，远端期次更早时保留本机（本机已推进、服务端尚未跟上）
+    if (!echoCompleted) {
+      if (existing.recur.length > 0 && existing.status !== 'completed' && existing.recurDone > 0
+        && dueMs > 0 && existing.dueMs > 0 && dueMs < existing.dueMs) {
+        // 保留本机更靠后的期次
+      } else {
+        existing.dueMs = dueMs;
+      }
+      existing.dueMin = t.dueMin !== undefined ? t.dueMin : existing.dueMin;
+    }
     if (clearPending) {
       existing.pendingOp = OP_NONE;
     }
+    StoreService.mark(ctx, F_TASKS);
+  }
+
+  /* ---------------- 重复任务系列推进（V1.1.1，对照 App 0.7.5 §13~§28） ---------------- */
+
+  static isRecurInstanceId(id: string): boolean {
+    return id.startsWith(RECUR_INST_PREFIX);
+  }
+
+  private static recurInstanceId(ownerId: string, day: number): string {
+    return `${RECUR_INST_PREFIX}${ownerId}:${day}`;
+  }
+
+  /** 历史行 id 内嵌的系列行 id（完成当时的 id；微软拆分改绑后可能已变） */
+  private static recurInstanceOwnerId(instId: string): string {
+    const rest = instId.substring(RECUR_INST_PREFIX.length);
+    const cut = rest.lastIndexOf(':');
+    return cut > 0 ? rest.substring(0, cut) : '';
+  }
+
+  /** 本机是否已有「该系列该期」的完成记录（按内嵌 id 前缀或同标题兜底，改绑后依然命中） */
+  static hasRecurInstanceOf(ownerId: string, ownerTitle: string, day: number): boolean {
+    if (day <= 0) {
+      return false;
+    }
+    const prefix = `${RECUR_INST_PREFIX}${ownerId}:`;
+    for (const r of StoreService.tasks) {
+      if (!StoreService.isRecurInstanceId(r.id) || r.dueMs !== day) {
+        continue;
+      }
+      if (r.id.startsWith(prefix) || (ownerTitle.length > 0 && r.title === ownerTitle)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  /** 待下发给微软的「已完成期次」列表（本机 meta，升序；空数组 = 没有待下发的完成） */
+  static async getRecurDonePush(ctx: common.Context, taskId: string): Promise<number[]> {
+    if (taskId.length === 0) {
+      return [];
+    }
+    const raw = await StoreService.getMeta(ctx, `${RECUR_DONE_PUSH_PREFIX}${taskId}`);
+    if (raw.length === 0) {
+      return [];
+    }
+    try {
+      const arr = JSON.parse(raw) as number[];
+      return Array.isArray(arr) ? arr : [];
+    } catch (e) {
+      return [];
+    }
+  }
+
+  /**
+   * 登记「这一期已在**本机**完成，待下发给微软」。幂等、升序、有上限。
+   * 只在「这条任务在微软侧确实存在（非在途新建）」时登记：还没创建的本地任务
+   * 没有远端对应物，登记了只会永远挂在那里。
+   *
+   * ⚠️ 必须在「推进到下一期」**之前**调用：推进后系列行的 status 已回到 notStarted，
+   * 完成下发的判据全靠这张登记表（App 0.7.5 §13 的核心教训）。
+   */
+  static async addRecurDonePush(ctx: common.Context, row: TodoTaskRow, dayMs: number): Promise<void> {
+    const day = TimeUtil.dayStart(dayMs);
+    if (row.recur.length === 0 || day <= 0 || row.pendingOp === OP_CREATE) {
+      return;
+    }
+    const list = await StoreService.getRecurDonePush(ctx, row.id);
+    if (list.indexOf(day) >= 0) {
+      return;
+    }
+    list.push(day);
+    list.sort((a: number, b: number): number => a - b);
+    while (list.length > RECUR_DONE_PUSH_MAX) {
+      list.shift();
+    }
+    await StoreService.setMeta(ctx, `${RECUR_DONE_PUSH_PREFIX}${row.id}`, JSON.stringify(list));
+  }
+
+  /** 撤销某一期的待下发完成（取消勾选 = 这一期没做） */
+  static async removeRecurDonePush(ctx: common.Context, taskId: string, dayMs: number): Promise<void> {
+    if (taskId.length === 0 || dayMs <= 0) {
+      return;
+    }
+    const day = TimeUtil.dayStart(dayMs);
+    const list = await StoreService.getRecurDonePush(ctx, taskId);
+    const rest: number[] = [];
+    for (const d of list) {
+      if (d !== day) {
+        rest.push(d);
+      }
+    }
+    if (rest.length === list.length) {
+      return;
+    }
+    await StoreService.setMeta(ctx, `${RECUR_DONE_PUSH_PREFIX}${taskId}`,
+      rest.length > 0 ? JSON.stringify(rest) : '');
+  }
+
+  static async clearRecurDonePush(ctx: common.Context, taskId: string): Promise<void> {
+    if (taskId.length === 0) {
+      return;
+    }
+    await StoreService.setMeta(ctx, `${RECUR_DONE_PUSH_PREFIX}${taskId}`, '');
+  }
+
+  /** 完成瞬间的原状态快照（取消完成时恢复 dueMs/dueMin/remindMs，App saveRecurSnapshot 同语义） */
+  private static async saveRecurSnapshot(ctx: common.Context, row: TodoTaskRow): Promise<void> {
+    const snap: RecurSnapshot = { dueMs: row.dueMs, dueMin: row.dueMin, remindMs: row.remindMs };
+    await StoreService.setMeta(ctx, `${RECUR_SNAPSHOT_PREFIX}${row.id}`, JSON.stringify(snap));
+  }
+
+  private static async readRecurSnapshot(ctx: common.Context,
+    taskId: string): Promise<RecurSnapshot | null> {
+    const raw = await StoreService.getMeta(ctx, `${RECUR_SNAPSHOT_PREFIX}${taskId}`);
+    if (raw.length === 0) {
+      return null;
+    }
+    try {
+      const obj = JSON.parse(raw) as RecurSnapshot;
+      if (typeof obj.dueMs === 'number' && obj.dueMs > 0) {
+        return obj;
+      }
+    } catch (e) {
+      // 快照损坏按不存在处理
+    }
+    return null;
+  }
+
+  private static async clearRecurSnapshot(ctx: common.Context, taskId: string): Promise<void> {
+    await StoreService.setMeta(ctx, `${RECUR_SNAPSHOT_PREFIX}${taskId}`, '');
+  }
+
+  /**
+   * 完成重复任务的当前期（仅处理期次语义，status/pendingOp 由调用方先置好）：
+   * 登记 → recurDone+1 → 推进或结束；系列继续时落 recurinst 历史行。
+   */
+  private static async completeSeriesOccurrence(ctx: common.Context, row: TodoTaskRow): Promise<void> {
+    const currentDay = TimeUtil.dayStart(row.dueMs);
+    const now = Date.now();
+    await StoreService.saveRecurSnapshot(ctx, row);
+    await StoreService.addRecurDonePush(ctx, row, currentDay);
+    row.recurDone = row.recurDone > 0 ? row.recurDone + 1 : 1;
+    const parts = RecurUtil.decompose(row.recur);
+    const total = parts.endType === 'count' ? parts.count : 0;
+    const next = RecurUtil.nextOccurrenceAfter(row.recur, currentDay);
+    const exhausted = (total > 0 && row.recurDone >= total) || next <= 0;
+    if (exhausted) {
+      // 系列最后一期：行保持 completed，规则串整个生命周期不变（清空会连带删掉微软侧整个系列）
+      row.status = 'completed';
+      row.completedAt = now;
+      return;
+    }
+    row.dueMs = next;
+    row.status = 'notStarted';
+    row.completedAt = 0;
+    await StoreService.recordRecurInstance(ctx, row, currentDay, now);
+  }
+
+  /** 历史行取消勾选：这一期挪回系列（撤登记 → 系列行回退一期 → 删除历史行） */
+  private static async reopenRecurInstance(ctx: common.Context, inst: TodoTaskRow): Promise<void> {
+    const day = TimeUtil.dayStart(inst.dueMs > 0 ? inst.dueMs : 0);
+    const ownerId = StoreService.recurInstanceOwnerId(inst.id);
+    if (ownerId.length > 0 && day > 0) {
+      await StoreService.removeRecurDonePush(ctx, ownerId, day);
+    }
+    let series: TodoTaskRow | null = null;
+    for (const r of StoreService.tasks) {
+      if (r.id === ownerId && r.recur.length > 0 && r.deletedAt === 0) {
+        series = r;
+        break;
+      }
+    }
+    if (series === null) {
+      // 内嵌 id 已随微软拆分改绑失效：按「同清单 + 同标题 + 有规则」兜底找回
+      for (const r of StoreService.tasks) {
+        if (!StoreService.isRecurInstanceId(r.id) && r.listId === inst.listId
+          && r.title === inst.title && r.recur.length > 0 && r.deletedAt === 0) {
+          series = r;
+          break;
+        }
+      }
+    }
+    if (series !== null && day > 0) {
+      await StoreService.removeRecurDonePush(ctx, series.id, day);
+      // 系列行仍停在「该期的下一期」时才回退（已推进多期时不回退 dueMs）
+      if (TimeUtil.dayStart(series.dueMs) === RecurUtil.nextOccurrenceAfter(series.recur, day)) {
+        series.dueMs = day;
+        series.status = 'notStarted';
+        series.completedAt = 0;
+        if (series.recurDone > 0) {
+          series.recurDone--;
+        }
+        if (series.pendingOp !== OP_CREATE) {
+          series.pendingOp = OP_UPDATE;
+        }
+        series.localEditedAt = Date.now();
+      }
+    }
+    const idx = StoreService.tasks.indexOf(inst);
+    if (idx >= 0) {
+      StoreService.tasks.splice(idx, 1);
+    }
+    StoreService.mark(ctx, F_TASKS);
+    StoreService.fireTaskDataChanged();
+  }
+
+  /** 落一条「已完成一期」的本机历史行（幂等：同 id 或同标题同日期已存在则跳过） */
+  static async recordRecurInstance(ctx: common.Context, owner: TodoTaskRow, dayMs: number,
+    completedAt: number): Promise<void> {
+    const day = TimeUtil.dayStart(dayMs);
+    if (owner.recur.length === 0 || day <= 0) {
+      return;
+    }
+    const id = StoreService.recurInstanceId(owner.id, day);
+    for (const r of StoreService.tasks) {
+      if (r.id === id) {
+        return;
+      }
+      // 系列行 id 会随微软拆分改绑：同标题同日期只保留一条
+      if (StoreService.isRecurInstanceId(r.id) && r.title === owner.title && r.dueMs === day) {
+        return;
+      }
+    }
+    const now = Date.now();
+    const row: TodoTaskRow = {
+      id: id,
+      listId: owner.listId,
+      listName: owner.listName,
+      title: owner.title,
+      status: 'completed',
+      importance: owner.importance,
+      dueMs: day,
+      dueMin: owner.dueMin,
+      startMs: 0,
+      startMin: -1,
+      trashListId: '',
+      lastModified: '',
+      eventId: 0,
+      etag: '',
+      pendingOp: OP_NONE,
+      localEditedAt: now,
+      createdAt: now,
+      projTitle: '',
+      projDueMs: 0,
+      calHidden: 1,
+      notes: owner.notes,
+      steps: owner.steps,
+      recur: '',
+      recurDone: 0,
+      myDay: 0,
+      calOn: 0,
+      completedAt: completedAt > 0 ? completedAt : now,
+      remindMs: 0,
+      deletedAt: 0
+    };
+    StoreService.tasks.push(row);
+    StoreService.mark(ctx, F_TASKS);
+    StoreService.pruneRecurInstances(ctx, owner.id);
+  }
+
+  /** 每个系列只保留最近 RECUR_INST_KEEP 条历史行（按 dueMs 降序淘汰最旧） */
+  private static pruneRecurInstances(ctx: common.Context, ownerId: string): void {
+    const prefix = `${RECUR_INST_PREFIX}${ownerId}:`;
+    const mine: TodoTaskRow[] = [];
+    for (const r of StoreService.tasks) {
+      if (r.id.startsWith(prefix)) {
+        mine.push(r);
+      }
+    }
+    if (mine.length <= RECUR_INST_KEEP) {
+      return;
+    }
+    mine.sort((a: TodoTaskRow, b: TodoTaskRow) => b.dueMs - a.dueMs);
+    for (let i = RECUR_INST_KEEP; i < mine.length; i++) {
+      const idx = StoreService.tasks.indexOf(mine[i]);
+      if (idx >= 0) {
+        StoreService.tasks.splice(idx, 1);
+      }
+    }
+    StoreService.mark(ctx, F_TASKS);
+  }
+
+  /** 拉取后的自愈去重：同标题同日期的完成历史只留最新一条（拆分改绑会造出重复） */
+  static async dropDuplicateRecurInstances(ctx: common.Context): Promise<number> {
+    await StoreService.ready(ctx);
+    const seen = new Map<string, TodoTaskRow>();
+    const doomed: TodoTaskRow[] = [];
+    for (const r of StoreService.tasks) {
+      if (!StoreService.isRecurInstanceId(r.id)) {
+        continue;
+      }
+      const key = `${r.title}\u0001${r.dueMs}`;
+      const kept = seen.get(key);
+      if (kept === undefined) {
+        seen.set(key, r);
+        continue;
+      }
+      doomed.push(kept.localEditedAt >= r.localEditedAt ? r : kept);
+      if (kept.localEditedAt < r.localEditedAt) {
+        seen.set(key, r);
+      }
+    }
+    if (doomed.length > 0) {
+      StoreService.tasks = StoreService.tasks.filter((r: TodoTaskRow) => doomed.indexOf(r) < 0);
+      StoreService.mark(ctx, F_TASKS);
+    }
+    return doomed.length;
+  }
+
+  /**
+   * 找远端「一次性完成实例」（已完成、无 recurrence）所属的本地系列行。
+   * 判据从强到弱（同清单 + 同标题 + 有规则 + 未删除，且该期不晚于当前期）：
+   * ① 本机已有该期完成记录；② 日期 = 当前期的下一期回退位/当前期/最近投影期；③ 在待下发完成登记里。
+   */
+  static async findRecurSeriesOwner(ctx: common.Context, listId: string, title: string,
+    instDay: number): Promise<TodoTaskRow | null> {
+    if (title.length === 0 || instDay <= 0) {
+      return null;
+    }
+    const candidates: TodoTaskRow[] = [];
+    for (const r of StoreService.tasks) {
+      if (StoreService.isRecurInstanceId(r.id) || r.listId !== listId || r.title !== title
+        || r.recur.length === 0 || r.deletedAt !== 0) {
+        continue;
+      }
+      const rowDay = TimeUtil.dayStart(r.dueMs > 0 ? r.dueMs : 0);
+      if (rowDay > 0 && instDay > rowDay) {
+        continue;
+      }
+      if (StoreService.hasRecurInstanceOf(r.id, r.title, instDay)) {
+        return r;
+      }
+      const projDay = TimeUtil.dayStart(r.projDueMs > 0 ? r.projDueMs : 0);
+      if (instDay === rowDay || instDay === projDay) {
+        return r;
+      }
+      candidates.push(r);
+    }
+    for (const r of candidates) {
+      const days = await StoreService.getRecurDonePush(ctx, r.id);
+      if (days.indexOf(instDay) >= 0) {
+        return r;
+      }
+    }
+    return null;
+  }
+
+  /**
+   * 找远端「系列续接任务」（微软完成一期后换新 id 承载系列）对应的本地系列行。
+   * 判据：同清单 + 同标题 + 同频率键，且期次相容（远端当前期 = 本机当前期/投影期/
+   * 待下发期次，或本机当前期恰好是远端当前期的下一期）。
+   */
+  static async findSeriesContinuationOwner(ctx: common.Context, listId: string, title: string,
+    remoteRule: string, remoteDay: number): Promise<TodoTaskRow | null> {
+    if (title.length === 0 || remoteRule.length === 0) {
+      return null;
+    }
+    const remoteKey = RecurUtil.decompose(remoteRule).key;
+    const candidates: TodoTaskRow[] = [];
+    for (const r of StoreService.tasks) {
+      if (StoreService.isRecurInstanceId(r.id) || r.listId !== listId || r.title !== title
+        || r.recur.length === 0 || r.deletedAt !== 0) {
+        continue;
+      }
+      if (RecurUtil.decompose(r.recur).key !== remoteKey) {
+        continue;
+      }
+      const rowDay = TimeUtil.dayStart(r.dueMs > 0 ? r.dueMs : 0);
+      const projDay = TimeUtil.dayStart(r.projDueMs > 0 ? r.projDueMs : 0);
+      if (remoteDay > 0 && (remoteDay === rowDay || remoteDay === projDay)) {
+        return r;
+      }
+      if (remoteDay > 0 && rowDay > 0
+        && rowDay === RecurUtil.nextOccurrenceAfter(remoteRule, remoteDay)) {
+        return r;   // 本机已推进一期（完成推送已发、微软拆分刚落地）
+      }
+      const days = await StoreService.getRecurDonePush(ctx, r.id);
+      if (remoteDay > 0 && days.indexOf(remoteDay) >= 0) {
+        return r;
+      }
+      candidates.push(r);
+    }
+    // 保险：身份唯一命中（同清单同标题同频率键只有一行）时即使期次对不上也认领——
+    // 本机与服务端的「下一期」算法可能有差异（如月末钳制），放过会让拆分落地时多出一条重复任务
+    if (candidates.length === 1) {
+      return candidates[0];
+    }
+    return null;
+  }
+
+  /** 规则合并（拉取）：频率/间隔/周几取远端（承载者语义），结束条件以本机为真源（App §27） */
+  private static mergeRecurRule(localRule: string, remoteRule: string): string {
+    const lp = RecurUtil.decompose(localRule);
+    const rp = RecurUtil.decompose(remoteRule);
+    if (lp.key.length === 0) {
+      return remoteRule;
+    }
+    if (rp.key.length === 0) {
+      return localRule;
+    }
+    let endType = lp.endType;
+    let endDate = lp.endDate;
+    let count = lp.count;
+    if (lp.endType === 'none' && rp.endType !== 'none') {
+      endType = rp.endType;
+      endDate = rp.endDate;
+      count = rp.count;
+    }
+    return RecurUtil.compose(rp.key, rp.interval, rp.weekDays, endType, endDate, count);
+  }
+
+  /**
+   * 系列续接改绑：本地行原地换成远端新承载者（id/etag/期次/规则/登记表迁移），不新建行。
+   * 期次不倒退（远端更早时保留本机）；结束条件以本机为真源；次数型用远端剩余校准 recurDone。
+   * 返回改绑前的旧 id（供调用方吸收旧承载者），未改绑返回 ''。
+   */
+  static async rebindSeriesRow(ctx: common.Context, row: TodoTaskRow, t: MsTask,
+    remoteRule: string): Promise<string> {
+    const oldId = row.id;
+    if (t.id.length === 0 || oldId === t.id) {
+      return '';
+    }
+    row.id = t.id;
+    row.title = t.title;
+    row.status = t.status;
+    row.importance = t.importance ?? row.importance;
+    row.lastModified = t.lastModifiedDateTime ?? row.lastModified;
+    row.etag = t.etag ?? '';
+    if (t.bodyContent !== undefined) {
+      row.notes = t.bodyContent;
+    }
+    if (t.steps !== undefined) {
+      row.steps = StepUtil.encode(t.steps);
+    }
+    const remoteDay = TimeUtil.dueMsFromGraph(t.dueDateTime);
+    const localDay = TimeUtil.dayStart(row.dueMs > 0 ? row.dueMs : 0);
+    if (remoteDay > 0 && (localDay <= 0 || remoteDay >= localDay)) {
+      row.dueMs = remoteDay;
+      row.dueMin = t.dueMin !== undefined ? t.dueMin : row.dueMin;
+    }
+    const merged = StoreService.mergeRecurRule(row.recur, remoteRule);
+    const remoteParts = RecurUtil.decompose(remoteRule);
+    const localParts = RecurUtil.decompose(merged);
+    if (localParts.endType === 'count' && remoteParts.endType === 'count') {
+      const done = localParts.count - remoteParts.count;
+      if (done > row.recurDone) {
+        row.recurDone = done;
+      }
+    }
+    row.recur = merged;
+    // 按 id 索引的本机登记随行迁移（完成下发/用户改规则标记/完成快照）
+    const doneDays = await StoreService.getRecurDonePush(ctx, oldId);
+    if (doneDays.length > 0) {
+      await StoreService.setMeta(ctx, `${RECUR_DONE_PUSH_PREFIX}${oldId}`, '');
+      await StoreService.setMeta(ctx, `${RECUR_DONE_PUSH_PREFIX}${row.id}`, JSON.stringify(doneDays));
+    }
+    const userEdit = await StoreService.getMeta(ctx, `${RECUR_USER_EDIT_PREFIX}${oldId}`);
+    if (userEdit.length > 0) {
+      await StoreService.setMeta(ctx, `${RECUR_USER_EDIT_PREFIX}${oldId}`, '');
+      await StoreService.setMeta(ctx, `${RECUR_USER_EDIT_PREFIX}${row.id}`, userEdit);
+    }
+    const snap = await StoreService.getMeta(ctx, `${RECUR_SNAPSHOT_PREFIX}${oldId}`);
+    if (snap.length > 0) {
+      await StoreService.setMeta(ctx, `${RECUR_SNAPSHOT_PREFIX}${oldId}`, '');
+      await StoreService.setMeta(ctx, `${RECUR_SNAPSHOT_PREFIX}${row.id}`, snap);
+    }
+    row.pendingOp = OP_NONE;
+    StoreService.mark(ctx, F_TASKS);
+    return oldId;
+  }
+
+  /** 服务端期次更靠后时本机跟随（不回拉）：推进到期次并保持未完成态（App followRemoteOccurrence） */
+  static async followRemoteOccurrence(ctx: common.Context, id: string, dayMs: number): Promise<void> {
+    await StoreService.ready(ctx);
+    const idx = StoreService.indexOfTask(id);
+    if (idx < 0 || dayMs <= 0) {
+      return;
+    }
+    const row = StoreService.tasks[idx];
+    const target = TimeUtil.dayStart(dayMs);
+    if (TimeUtil.dayStart(row.dueMs > 0 ? row.dueMs : 0) === target) {
+      return;
+    }
+    row.dueMs = target;
+    row.status = 'notStarted';
+    row.completedAt = 0;
+    row.localEditedAt = Date.now();
     StoreService.mark(ctx, F_TASKS);
   }
 
@@ -1066,7 +1622,9 @@ export class StoreService {
     const removed: TodoTaskRow[] = [];
     const kept: TodoTaskRow[] = [];
     for (const row of StoreService.tasks) {
-      if (row.listId === listId && !keepIds.has(row.id) && row.pendingOp === OP_NONE) {
+      // recurinst: 历史行是纯本机完成记录，远端永远不会有对应任务，必须豁免
+      if (row.listId === listId && !keepIds.has(row.id) && row.pendingOp === OP_NONE
+        && !StoreService.isRecurInstanceId(row.id)) {
         removed.push(row);
       } else {
         kept.push(row);
@@ -1088,6 +1646,8 @@ export class StoreService {
     }
     const row = StoreService.tasks[idx];
     StoreService.tasks.splice(idx, 1);
+    // 系列行删除后其「待下发完成」登记随之作废（meta 按行 id 索引，留着只会空转）
+    await StoreService.clearRecurDonePush(ctx, id);
     StoreService.mark(ctx, F_TASKS);
     return row;
   }
@@ -1386,6 +1946,7 @@ export class StoreService {
       notes: draft.notes,
       steps: StepUtil.encode(draft.steps),
       recur: draft.recur,
+      recurDone: 0,
       myDay: draft.myDay ? 1 : 0,
       calOn: draft.calOn ? 1 : 0,
       completedAt: 0,
@@ -1403,6 +1964,11 @@ export class StoreService {
   /**
    * 本地编辑。标题/状态/截止/备注/步骤/重复/优先级/截止时刻为可同步字段 → 打待推送队列；
    * calOn/myDay 仅本地生效，不打队列。重新开启日历同步或改期会撤销「不落日历」标记。
+   *
+   * V1.1.1 系列推进（对照 App 0.7.5 §13/§14/§20）：完成重复任务 = 完成**当前期**——
+   * ① 先登记「待下发完成」（推进后 status 不再是 completed，完成下发全靠登记表驱动）；
+   * ② 系列行立即推进到下一期并回到「未完成」（剩余次数仍显示在未完成任务里）；
+   * ③ 已完成的一期改由 `recurinst:` 历史行承载；序列用尽时行保持 completed、规则不清空。
    */
   static async editLocalTask(ctx: common.Context, id: string, patch: LocalTaskPatch): Promise<void> {
     await StoreService.ready(ctx);
@@ -1411,6 +1977,17 @@ export class StoreService {
       return;
     }
     const row = StoreService.tasks[idx];
+    // recurinst: 历史行被取消勾选 =「这一期其实没做」→ 挪回系列并撤掉这条记录（App reopenRecurInstance）
+    if (StoreService.isRecurInstanceId(id) && patch.status !== undefined
+      && patch.status !== 'completed') {
+      await StoreService.reopenRecurInstance(ctx, row);
+      return;
+    }
+    // 编辑弹窗是整单保存（所有字段都带值）：判断「用户是否真的动过」要看值是否相等，
+    // 否则弹窗内勾完成会因为带了 dueMs 而被当成改期、系列不推进
+    const dueUnchanged = patch.dueMs === undefined || patch.dueMs === row.dueMs;
+    const recurUnchanged = patch.recur === undefined || patch.recur === row.recur;
+    let seriesAdvanced = false;
     const syncable = patch.title !== undefined || patch.status !== undefined
       || patch.dueMs !== undefined || patch.notes !== undefined || patch.steps !== undefined
       || patch.recur !== undefined || patch.importance !== undefined || patch.remindMs !== undefined
@@ -1422,18 +1999,50 @@ export class StoreService {
     if (patch.title !== undefined) {
       row.title = patch.title;
     }
+    // 用户显式改过重复规则：注销旧的完成计数、登记「允许下发 recurrence」（普通同步一律 omitRecur）
+    if (patch.recur !== undefined && patch.recur !== row.recur) {
+      row.recurDone = 0;
+      await StoreService.setMeta(ctx, `${RECUR_USER_EDIT_PREFIX}${row.id}`, '1');
+    }
     if (patch.status !== undefined) {
-      row.status = patch.status;
       // 完成时刻：标记完成时记录，取消完成清零
       if (patch.status === 'completed') {
-        if (row.completedAt <= 0) {
-          row.completedAt = Date.now();
+        if (row.recur.length > 0 && row.status !== 'completed' && row.dueMs > 0
+          && dueUnchanged && recurUnchanged) {
+          // 只完成（未同时改期/改规则）：完成当前期并把系列推进到下一期
+          await StoreService.completeSeriesOccurrence(ctx, row);
+          seriesAdvanced = true;
+        } else {
+          row.status = patch.status;
+          if (row.completedAt <= 0) {
+            row.completedAt = Date.now();
+          }
         }
       } else {
+        const wasCompleted = row.status === 'completed';
+        row.status = patch.status;
         row.completedAt = 0;
+        if (wasCompleted && row.recur.length > 0) {
+          // 取消完成 = 这一期没做：必须同步撤销「待下发的完成」，
+          // 否则下一轮同步仍会把这一期发给微软，服务端照样推进系列
+          await StoreService.removeRecurDonePush(ctx, row.id, row.dueMs > 0 ? row.dueMs : 0);
+          if (row.recurDone > 0) {
+            row.recurDone--;
+          }
+          if (dueUnchanged && recurUnchanged) {
+            const snap = await StoreService.readRecurSnapshot(ctx, row.id);
+            if (snap !== null) {
+              row.dueMs = snap.dueMs;
+              row.dueMin = snap.dueMin;
+              row.remindMs = snap.remindMs;
+            }
+          }
+          await StoreService.clearRecurSnapshot(ctx, row.id);
+        }
       }
     }
-    if (patch.dueMs !== undefined) {
+    if (patch.dueMs !== undefined && !seriesAdvanced) {
+      // 系列刚推进过：patch 里的截止日是完成前旧值，绝不能把推进结果覆盖回去
       row.dueMs = patch.dueMs;
       if (patch.dueMs > 0) {
         row.calHidden = 0;
@@ -1767,6 +2376,8 @@ export class StoreService {
           target.notes = t.notes;
           target.steps = t.steps;
           target.recur = t.recur;
+          target.recurDone = typeof t.recurDone === 'number' && t.recurDone >= 0
+            ? t.recurDone : target.recurDone;
           target.myDay = t.myDay;
           target.calOn = t.calOn;
           target.completedAt = t.completedAt;

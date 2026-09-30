@@ -179,6 +179,8 @@ export class TransferService {
       notes: String(o['notes'] ?? ''),
       steps: String(o['steps'] ?? '[]'),
       recur: String(o['recur'] ?? ''),
+      // V1.1.1 系列已完成期数：旧备份没有 → 0（loadInternal 同口径）
+      recurDone: TransferService.numOf(o, 'recurDone', 0),
       myDay: TransferService.numOf(o, 'myDay', 0),
       calOn: TransferService.numOf(o, 'calOn', 1),
       completedAt: TransferService.numOf(o, 'completedAt', 0),

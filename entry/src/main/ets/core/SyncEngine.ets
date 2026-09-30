@@ -9,7 +9,7 @@ import { HttpError } from '../util/HttpUtil';
 import { SyncResult, TodoTaskRow, PushOutcome,
   OP_NONE, OP_CREATE, OP_UPDATE, OP_DELETE } from '../model/TodoModels';
 import { TimeUtil } from '../util/TimeUtil';
-import { StepUtil } from '../util/RecurUtil';
+import { StepUtil, RecurUtil } from '../util/RecurUtil';
 import { errMsg } from '../util/ErrorUtil';
 
 /**
@@ -62,6 +62,11 @@ export class SyncEngine {
       removedRows = removedRows.concat(backfill.removed);
       result.pushed += backfill.pushed;
       result.conflicts += backfill.conflicts;
+      // V1.1.1 自愈：微软拆分改绑会给同一期落下重复的完成记录，收尾统一去重
+      const dedup = await StoreService.dropDuplicateRecurInstances(ctx);
+      if (dedup > 0) {
+        await StoreService.addLog(ctx, 'info', `已合并重复的完成记录 ${dedup} 条`);
+      }
       const flush = await SyncEngine.flushToCalendar(ctx, removedRows, false, '');
       result.listCount = flush.listCount;
       result.taskCount = flush.taskCount;
@@ -171,13 +176,88 @@ export class SyncEngine {
     }
     for (const row of updates) {
       try {
-        const updated = await GraphService.updateTask(row.listId, row.id, row.title, row.status,
-          row.dueMs, row.notes, row.recur, row.etag, row.importance, row.remindMs, row.dueMin);
+        // V1.1.1 完成下发（对照 App 0.7.5 §13/§23）：判据是「待下发完成登记表」而非 row.status
+        // ——系列行在完成瞬间就已回到 notStarted，完成动作全靠登记表驱动。
+        // 只发 status=completed（omitDue+omitRecur），期次推进与实例生成交给微软服务端。
+        const doneDays = row.recur.length > 0
+          ? await StoreService.getRecurDonePush(ctx, row.id) : [];
+        const asCompletion = doneDays.length > 0;
+        let remoteDay = 0;
+        let remoteStatus = '';
+        if (row.recur.length > 0) {
+          try {
+            const remoteNow = await GraphService.getTask(row.listId, row.id);
+            remoteDay = TimeUtil.dayStart(TimeUtil.dueMsFromGraph(remoteNow.dueDateTime));
+            remoteStatus = remoteNow.status;
+          } catch (e) {
+            remoteDay = 0;   // 取不到远端当前期就按本机状态走
+          }
+        }
+        if (asCompletion && remoteDay > 0 && doneDays[doneDays.length - 1] > 0
+          && remoteDay > doneDays[doneDays.length - 1]) {
+          // 不得重复下发同一期完成：双端各完成一期时服务端已推进到更晚期次，
+          // 再发一次「完成」会把次数型系列提前耗尽（App 0.7.5 真机实测）
+          await StoreService.clearRecurDonePush(ctx, row.id);
+          await StoreService.afterPush(ctx, row.id, '', '');
+          await StoreService.addLog(ctx, 'info',
+            `微软侧已推进到更晚的期次，「${row.title}」的完成不再重复下发`);
+          outcome.pushed++;
+          continue;
+        }
+        if (!asCompletion && row.recur.length > 0 && remoteStatus === 'completed'
+          && row.status !== 'completed') {
+          // 旧承载任务已被微软降级成「已完成的一次性实例」（本机完成推送成功后的拆分）：
+          // 本机行是推进后的系列行，绝不能把 notStarted/新期次写到那条实例上，等拉取侧改绑
+          await StoreService.addLog(ctx, 'info',
+            `「${row.title}」的旧承载任务已完成拆分，本轮跳过推送，等待改绑`);
+          continue;
+        }
+        let omitDue = asCompletion;
+        let omitRecur = asCompletion;
+        if (row.recur.length > 0 && !asCompletion) {
+          // 系列行的普通更新绝不重发 recurrence（服务端会按锚点重算期次、甚至新建系列）；
+          // 只有用户显式改过规则才允许下发
+          const userEdited = (await StoreService.getMeta(ctx, `recur_user_edit:${row.id}`)).length > 0;
+          if (!userEdited) {
+            omitRecur = true;
+          }
+          if (remoteDay > 0 && row.dueMs > 0 && remoteDay > TimeUtil.dayStart(row.dueMs)) {
+            omitDue = true;   // 服务端期次更靠后 → 不发日期，本机跟随（不回拉）
+            await StoreService.followRemoteOccurrence(ctx, row.id, remoteDay);
+            await StoreService.addLog(ctx, 'info',
+              `服务端期次比本机更靠后，「${row.title}」已跟随、不回拉`);
+          }
+        }
+        const updated = await GraphService.updateTask(row.listId, row.id, row.title,
+          asCompletion ? 'completed' : row.status,
+          row.dueMs, row.notes, row.recur, row.etag, row.importance, row.remindMs, row.dueMin,
+          omitDue, omitRecur);
+        if (asCompletion) {
+          await StoreService.clearRecurDonePush(ctx, row.id);
+          await StoreService.addLog(ctx, 'info',
+            `已向微软下发「${row.title}」的完成（只发状态，期次推进交给服务端）`);
+        }
         await GraphService.reconcileSteps(row.listId, row.id, StepUtil.decode(row.steps));
         await StoreService.afterPush(ctx, row.id, updated.etag ?? '', updated.lastModifiedDateTime ?? '');
+        if (!omitRecur) {
+          // 规则已按用户意图下发 → 注销标记，避免下一轮又发一次
+          await StoreService.setMeta(ctx, `recur_user_edit:${row.id}`, '');
+        }
         outcome.pushed++;
       } catch (e) {
         if (e instanceof HttpError && e.status === 404) {
+          // 完成推送 404 = 旧承载任务已被拆分/迁移（多半是另一端完成的）：
+          // 本机行是推进后的系列行，绝不能 purge，交给拉取侧改绑
+          const doneDays = row.recur.length > 0
+            ? await StoreService.getRecurDonePush(ctx, row.id) : [];
+          if (doneDays.length > 0) {
+            await StoreService.clearRecurDonePush(ctx, row.id);
+            await StoreService.afterPush(ctx, row.id, '', '');
+            await StoreService.addLog(ctx, 'info',
+              `「${row.title}」的旧承载任务已不存在（微软已完成系列拆分），等待拉取改绑`);
+            outcome.pushed++;
+            continue;
+          }
           const purged = await StoreService.purgeTask(ctx, row.id);
           if (purged !== null) {
             outcome.removed.push(purged);
@@ -186,8 +266,25 @@ export class SyncEngine {
         }
         if (e instanceof HttpError && e.status === 412) {
           outcome.conflicts++;
+          if (row.recur.length > 0
+            && (await StoreService.getRecurDonePush(ctx, row.id)).length > 0) {
+            // 完成下发的 412：不再强推（强推会把 notStarted 的系列行写到旧承载者上），交给拉取侧
+            await StoreService.clearRecurDonePush(ctx, row.id);
+            await StoreService.afterPush(ctx, row.id, '', '');
+            outcome.pushed++;
+            continue;
+          }
           await SyncEngine.resolveConflict(ctx, row);
           outcome.pushed++;
+          continue;
+        }
+        if (e instanceof HttpError && e.status >= 400 && e.status < 500) {
+          // 数据被服务端拒绝（如旧版把内部枚举直发 Graph 的 400）：留本地不再重试（死信处置），
+          // 不再中断整轮同步——单条脏数据不该打死全部清单的推拉
+          await StoreService.clearRecurDonePush(ctx, row.id);
+          await StoreService.afterPush(ctx, row.id, '', '');
+          await StoreService.addLog(ctx, 'error',
+            `任务「${row.title}」更新被微软拒绝（HTTP ${e.status}），已仅保留本地，不再重试`);
           continue;
         }
         throw e as Error;
@@ -232,8 +329,16 @@ export class SyncEngine {
       await StoreService.applyRemoteTask(ctx, row.listId, row.listName, remote, true);
       return;
     }
+    // 本机胜出强推：系列行不重发 recurrence（除非用户显式改过规则）、不把服务端期次往回拉
+    const userEdited = row.recur.length > 0
+      && (await StoreService.getMeta(ctx, `recur_user_edit:${row.id}`)).length > 0;
+    const omitRecur = row.recur.length > 0 && !userEdited;
+    const remoteDay = TimeUtil.dayStart(TimeUtil.dueMsFromGraph(remote.dueDateTime));
+    const omitDue = row.recur.length > 0 && remoteDay > 0 && row.dueMs > 0
+      && remoteDay > TimeUtil.dayStart(row.dueMs);
     const updated = await GraphService.updateTask(row.listId, row.id, row.title, row.status,
-      row.dueMs, row.notes, row.recur, '', row.importance, row.remindMs, row.dueMin);
+      row.dueMs, row.notes, row.recur, '', row.importance, row.remindMs, row.dueMin,
+      omitDue, omitRecur);
     await GraphService.reconcileSteps(row.listId, row.id, StepUtil.decode(row.steps));
     await StoreService.afterPush(ctx, row.id, updated.etag ?? '', updated.lastModifiedDateTime ?? '');
   }
@@ -242,13 +347,93 @@ export class SyncEngine {
    * 全量拉取 + 本地对账（Graph v1.0 个人账户不支持 tasks delta）：
    * 待推送行跳过（由推送+冲突路径处理）；etag 相同视为无变化跳过，减少无谓写库；
    * 远端已不存在的任务删本地行并连带清理日程。
+   *
+   * V1.1.1 系列对账（对照 App 0.7.5 §25/§28：微软「完成一期」会把一条系列拆成两条实体——
+   * 新任务承载系列推进到下一期 + 一条已完成的一次性实例）：
+   *  - 阶段 1 吸收：已完成且无 recurrence 的远端任务，命中本地系列行的 → 记入 recurinst
+   *    历史行，绝不物化成新任务（否则每完成一期就多出一条单日任务）；
+   *  - 阶段 2 改绑：带 recurrence 的新承载任务按「清单+标题+频率键+期次相容」认领本地系列行，
+   *    原地改绑（id/期次/规则/登记表迁移），绝不插成第二条重复任务；
+   *  - 阶段 3 常规对账：其余任务走 applyRemoteTask（内置回声守卫/规则合并/期次不倒退）。
    */
   private static async pullRemote(ctx: common.Context, listId: string,
     listName: string): Promise<void> {
     const tasks = await GraphService.getTasksFull(listId);
     const keepIds = new Set<string>();
     for (const t of tasks) {
-      keepIds.add(t.id);
+      if (t.id.length > 0) {
+        keepIds.add(t.id);
+      }
+    }
+    // ── 阶段 1：吸收「完成一期」的一次性实例
+    const absorbedIds = new Set<string>();
+    for (const t of tasks) {
+      if (t.id.length === 0 || t.status !== 'completed' || absorbedIds.has(t.id)) {
+        continue;
+      }
+      if (RecurUtil.ruleFromGraph(t.recurType ?? '', t.recurInterval ?? 1, t.recurDays ?? [],
+        t.recurRangeType ?? '', t.recurCount ?? 0, t.recurUntil ?? '').length > 0) {
+        continue;
+      }
+      if (await StoreService.getTaskRow(ctx, t.id) !== null) {
+        continue;
+      }
+      const instDay = TimeUtil.dayStart(TimeUtil.dueMsFromGraph(t.dueDateTime));
+      if (instDay <= 0) {
+        continue;
+      }
+      const owner = await StoreService.findRecurSeriesOwner(ctx, listId, t.title, instDay);
+      if (owner === null) {
+        continue;
+      }
+      absorbedIds.add(t.id);
+      await StoreService.recordRecurInstance(ctx, owner, instDay,
+        TimeUtil.parseMs(t.lastModifiedDateTime ?? '') || Date.now());
+      await StoreService.addLog(ctx, 'info',
+        `已并入微软侧完成的重复任务一期：「${t.title}」${TimeUtil.formatDate(instDay)}（不新建任务）`);
+    }
+    // ── 阶段 2：系列续接认领 + 原地改绑
+    for (const t of tasks) {
+      if (t.id.length === 0 || absorbedIds.has(t.id)) {
+        continue;
+      }
+      const remoteRule = RecurUtil.ruleFromGraph(t.recurType ?? '', t.recurInterval ?? 1,
+        t.recurDays ?? [], t.recurRangeType ?? '', t.recurCount ?? 0, t.recurUntil ?? '');
+      if (remoteRule.length === 0 || await StoreService.getTaskRow(ctx, t.id) !== null) {
+        continue;
+      }
+      const remoteDay = TimeUtil.dayStart(TimeUtil.dueMsFromGraph(t.dueDateTime));
+      const owner = await StoreService.findSeriesContinuationOwner(ctx, listId, t.title,
+        remoteRule, remoteDay);
+      if (owner === null) {
+        continue;
+      }
+      const oldId = await StoreService.rebindSeriesRow(ctx, owner, t, remoteRule);
+      if (oldId.length === 0) {
+        continue;
+      }
+      absorbedIds.add(oldId);   // 旧承载者已降级为一次性实例，不再当新任务插入
+      await StoreService.addLog(ctx, 'info',
+        `微软侧换了承载任务的同一条系列：「${t.title}」已原地改绑（未新建重复任务）`);
+      // 旧承载者若已完成，补一条本机完成记录（按改绑后的新行归属）
+      for (const old of tasks) {
+        if (old.id !== oldId || old.status !== 'completed') {
+          continue;
+        }
+        const fresh = await StoreService.getTaskRow(ctx, t.id);
+        const oldDay = TimeUtil.dayStart(TimeUtil.dueMsFromGraph(old.dueDateTime));
+        if (fresh !== null && oldDay > 0) {
+          await StoreService.recordRecurInstance(ctx, fresh, oldDay,
+            TimeUtil.parseMs(old.lastModifiedDateTime ?? '') || Date.now());
+        }
+        break;
+      }
+    }
+    // ── 阶段 3：常规对账
+    for (const t of tasks) {
+      if (t.id.length === 0 || absorbedIds.has(t.id)) {
+        continue;
+      }
       const row = await StoreService.getTaskRow(ctx, t.id);
       if (row !== null && row.pendingOp !== OP_NONE) {
         continue;
