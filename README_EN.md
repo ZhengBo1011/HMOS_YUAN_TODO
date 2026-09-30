@@ -4,8 +4,8 @@
 ![API](https://img.shields.io/badge/API-24%2B-green)
 ![Type](https://img.shields.io/badge/Type-AtomicService-9cf)
 ![Language](https://img.shields.io/badge/ArkTS-TypeScript-%23117bb8)
-![Version](https://img.shields.io/badge/Version-1.0.0-brightgreen)
-![Status](https://img.shields.io/badge/Status-Preview-orange)
+![Version](https://img.shields.io/badge/Version-1.1.1-brightgreen)
+![Status](https://img.shields.io/badge/Status-Stable-green)
 ![License](https://img.shields.io/badge/License-MIT-yellow)
 
 > [简体中文](./README.md) ｜ English
@@ -17,7 +17,7 @@ The **HarmonyOS atomic service** edition of Todo Hub: install-free and instantly
 - Package type: `atomicService`, single `entry` module
 - Device types: phone / tablet
 
-> **Status: v1.1.0 (Stable)**. The **1.x line stays free forever** — no payment entry at all. The one-time buyout (¥5 list / ¥3 launch price) will only take effect after **2.0** ships, and 2.0 is not coming any time soon.
+> **Status: v1.1.1 (Stable)**. The **1.x line stays free forever** — no payment entry at all. The one-time buyout (¥5 list / ¥3 launch price) will only take effect after **2.0** ships, and 2.0 is not coming any time soon.
 
 ---
 
@@ -94,6 +94,24 @@ cd HMOS_YUAN_TODO
 
 ## 5. Changelog
 
+### v1.1.1 (2026-09-30, versionCode 7, **Stable**)
+
+This release focuses on **recurring tasks in the Microsoft To Do account** — how recurrence is mapped, round-tripped and advanced.
+
+**Recurring tasks, much better**
+
+- Completing one occurrence now **advances the task to the next occurrence**, which stays in the open list with a toast showing the next date and the remaining count; the finished occurrence is kept in the completed records and can be un-ticked to revert.
+- The remaining count **stays in step with the Microsoft cloud**: completion only reports status, the occurrence is advanced by Microsoft, so multiple devices never double-advance or roll back.
+- End conditions are narrowed to **"never ends"** and **"ends after N times"**: Microsoft To Do itself has no "repeat until a date", so that option is gone; existing end dates in old data are preserved as-is.
+
+**Fixes**
+
+- Fixed monthly / yearly recurring tasks failing the whole sync with HTTP 400 — they are now sent as the Microsoft-required "absolute monthly / absolute yearly" patterns, interoperable with Microsoft To Do and the full App.
+- Fixed monthly / yearly recurring tasks synced down from Microsoft showing as "does not repeat"; the rule now comes back intact.
+- Fixed "ends after N times" reverting to "never ends" after reopening: the end condition chosen when creating a task or switching frequency is now saved correctly.
+- Multi-day recurrence such as "every Monday and Wednesday" no longer degrades to a single day after syncing, and the original interval and end condition survive editing.
+- A task rejected by Microsoft no longer aborts the whole sync: it stays local and is logged in the cloud-sync log while everything else keeps pushing and pulling.
+
 ### v1.1.0 (2026-09-26, versionCode 6, **Stable**)
 
 - Title bar layout: the "Sync" button now sits next to the title instead of being pushed to the far right by the system capsule; long titles shrink automatically and neither ever leaves the screen.
@@ -129,7 +147,7 @@ cd HMOS_YUAN_TODO
 
 ## 6. Roadmap
 
-- **Current (v1.1.0, this release)**: list trash, unlimited widget rows and appearance fixes, dedicated create/edit entries with a full form, fuller date rule with include-toggles, free/buyout policy.
+- **Current (v1.1.1, this release)**: recurrence mapping and round-trip fixes, occurrence advancement on completion, end conditions narrowed to "never / after N times", single-task sync failures no longer abort the whole sync.
 - **2.0 (later, not imminent)**: buyout mode enabled (¥5 list / ¥3 launch); further capabilities TBD.
 
 ## 7. License
