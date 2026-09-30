@@ -49,6 +49,14 @@ export interface MsTask {
   recurType?: string;
   recurInterval?: number;
   recurDays?: string[];
+  /** recurrence.range.type：noEnd | numbered | endDate（V1.1.1 起参与重复规则往返） */
+  recurRangeType?: string;
+  /** recurrence.range.numberOfOccurrences：微软口径为「剩余期数」 */
+  recurCount?: number;
+  /** recurrence.range.endDate（yyyy-MM-dd；noEnd 时微软给 0001-01-01 占位） */
+  recurUntil?: string;
+  /** recurrence.range.startDate（yyyy-MM-dd，系列锚点；暂只作诊断留痕） */
+  recurStartDate?: string;
   steps?: TaskStep[];
 }
 
@@ -195,8 +203,16 @@ export interface TodoTaskRow {
   notes: string;
   /** 步骤 JSON（[{name,checked}]） */
   steps: string;
-  /** 重复规则：'' | key | key:interval */
+  /**
+   * 重复规则：'' | key[:interval][w:周几][#cN|#uyyyyMMdd]（V1.1.1 起带周几集合与结束条件，
+   * 如 weekly:2w:1,3#c10；旧数据 '' | key | key:interval 仍可读）。
+   */
   recur: string;
+  /**
+   * 当前规则下已完成的期数（V1.1.1 系列推进用）。#c 次数型的剩余 = 总期数 − recurDone；
+   * 每完成一期 +1、取消一期 −1；规则变更时归零重建。旧数据缺失兜底 0（loadInternal）。
+   */
+  recurDone: number;
   /** 是否加入我的一天（本地标记） */
   myDay: number;
   /** 是否同步到系统日历（本地开关） */

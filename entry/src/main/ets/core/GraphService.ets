@@ -1,4 +1,5 @@
 import { http } from '@kit.NetworkKit';
+import { hilog } from '@kit.PerformanceAnalysisKit';
 import { AuthConfig } from '../config/AuthConfig';
 import { HttpUtil, HttpError } from '../util/HttpUtil';
 import { AuthRequiredError } from '../util/ErrorUtil';
@@ -110,7 +111,13 @@ export class GraphService {
       parts.push(`"body":{"content":${JSON.stringify(notes)},"contentType":"text"}`);
     }
     if (recur.length > 0) {
-      parts.push(RecurUtil.graphJson(recur, TimeUtil.graphStartDate(dueMs)));
+      // 规则映射失败（未知键等）时整体省略 recurrence：绝不能把「不重复」当 null 发出去清掉远端系列
+      const recurJson = RecurUtil.graphJson(recur, dueMs);
+      if (recurJson.length > 0) {
+        parts.push(recurJson);
+      } else {
+        GraphService.logRecurGuard('create', listId, '', recur);
+      }
     }
     const url = `${AuthConfig.GRAPH_BASE}/me/todo/lists/${listId}/tasks`;
     const created = await GraphService.call('POST', url, `{${parts.join(',')}}`) as Record<string, Object>;
@@ -120,17 +127,23 @@ export class GraphService {
   /**
    * 更新任务（标题/状态/截止/备注/重复/优先级/提醒）。
    * dueMs>0 设为当日 00:00（或带时刻），=0 传 null 清除；recur='' 传 recurrence:null 清除。
+   * omitDue/omitRecur：完成重复任务的一期时置 true（V1.1.1 对照 App 0.7.5 结论）——
+   * 「完成 + dueDateTime + recurrence」会被微软理解成从锚点重新开始（重启系列），
+   * 期次推进交给服务端：省略这两个字段，只发 status 与其余编辑内容。
    * etag 非空时带 If-Match，远端已变则返回 412。
    */
   static async updateTask(listId: string, taskId: string, title: string, status: string,
     dueMs: number, notes: string, recur: string, etag: string,
-    importance: string = 'normal', remindMs: number = 0, dueMin: number = -1): Promise<MsTask> {
+    importance: string = 'normal', remindMs: number = 0, dueMin: number = -1,
+    omitDue: boolean = false, omitRecur: boolean = false): Promise<MsTask> {
     const parts: string[] = [`"title":${JSON.stringify(title)}`, `"status":"${status}"`,
       `"importance":"${importance}"`];
-    if (dueMs > 0) {
-      parts.push(`"dueDateTime":${JSON.stringify(TimeUtil.graphDueFromMs(dueMs, dueMin))}`);
-    } else {
-      parts.push(`"dueDateTime":null`);
+    if (!omitDue) {
+      if (dueMs > 0) {
+        parts.push(`"dueDateTime":${JSON.stringify(TimeUtil.graphDueFromMs(dueMs, dueMin))}`);
+      } else {
+        parts.push(`"dueDateTime":null`);
+      }
     }
     if (remindMs > 0) {
       parts.push(`"reminderDateTime":${JSON.stringify(TimeUtil.graphReminderFromMs(remindMs))}`,
@@ -139,10 +152,18 @@ export class GraphService {
       parts.push(`"reminderDateTime":null`, `"isReminderOn":false`);
     }
     parts.push(`"body":{"content":${JSON.stringify(notes)},"contentType":"text"}`);
-    if (recur.length > 0) {
-      parts.push(RecurUtil.graphJson(recur, TimeUtil.graphStartDate(dueMs)));
-    } else {
-      parts.push(`"recurrence":null`);
+    if (!omitRecur) {
+      if (recur.length > 0) {
+        // 规则映射失败时省略字段（保远端原状）；只有 recur===''（用户显式改不重复）才发 null
+        const recurJson = RecurUtil.graphJson(recur, dueMs);
+        if (recurJson.length > 0) {
+          parts.push(recurJson);
+        } else {
+          GraphService.logRecurGuard('update', listId, taskId, recur);
+        }
+      } else {
+        parts.push(`"recurrence":null`);
+      }
     }
     const url = `${AuthConfig.GRAPH_BASE}/me/todo/lists/${listId}/tasks/${taskId}`;
     const updated = await GraphService.call('PATCH', url, `{${parts.join(',')}}`, etag) as Record<string, Object>;
@@ -284,6 +305,21 @@ export class GraphService {
           task.recurDays = names;
         }
       }
+      // V1.1.1：range 一并带出（numbered/endDate/noEnd），供规则串保留结束条件
+      const range = recur['range'] as Record<string, Object>;
+      if (range !== undefined && range !== null) {
+        task.recurRangeType = String(range['type'] ?? '');
+        const occ = range['numberOfOccurrences'];
+        if (occ !== undefined && occ !== null) {
+          task.recurCount = Number(occ);
+        }
+        if (range['endDate'] !== undefined && range['endDate'] !== null) {
+          task.recurUntil = String(range['endDate']);
+        }
+        if (range['startDate'] !== undefined && range['startDate'] !== null) {
+          task.recurStartDate = String(range['startDate']);
+        }
+      }
     }
     const items = rec['checklistItems'] as Object[];
     if (items !== undefined && items !== null) {
@@ -300,5 +336,15 @@ export class GraphService {
   private static nextLink(page: Record<string, Object>): string {
     const next = page['@odata.nextLink'];
     return next !== undefined ? String(next) : '';
+  }
+
+  /**
+   * V1.1.1：重复规则被发送守卫拦下时的诊断日志（对照 App 0.7.5 的 logRecurGuard）。
+   * 只记录业务字段（action/listId/taskId/本地规则串），绝不记录 token/header 等凭据。
+   */
+  private static logRecurGuard(action: string, listId: string, taskId: string, recur: string): void {
+    hilog.error(0xA100, 'MsRecur',
+      'recurrence guard action=%{public}s listId=%{public}s taskId=%{public}s localRecur=%{public}s',
+      action, listId, taskId, recur);
   }
 }
