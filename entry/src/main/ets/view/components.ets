@@ -590,6 +590,11 @@ export struct TaskEditDialog {
   @Prop initDueMin: number = -1;
   @Prop initPriority: number = 1;
   @Prop initRecurIdx: number = 0;
+  /**
+   * 完整重复规则串（V1.1.1）：key[:interval][w:周几][#cN|#uyyyyMMdd]。
+   * 非空时按它回填（保留间隔/周几/结束条件），空串时退回 initRecurIdx 的键。
+   */
+  @Prop initRecurRule: string = '';
   @Prop initNotes: string = '';
   @Prop initSteps: string = '';
   @Prop initMyDay: boolean = false;
@@ -608,6 +613,12 @@ export struct TaskEditDialog {
   private kbCb?: (h: number) => void;
   @State priority: number = 1;
   @State recurIdx: number = 0;
+  /** 重复结束条件：0=永不结束 1=共N次结束 2=旧数据「到某天结束」兼容位（不可再选，不动即保留） */
+  @State recurEndIdx: number = 0;
+  /** 旧数据（完整版 App 下发）的结束日期段（yyyy-MM-dd）；仅 recurEndIdx===2 时参与保存 */
+  @State recurEndDate: string = '';
+  /** 共N次结束的次数输入（仅 recurEndIdx===2 时参与保存） */
+  @State recurEndCountText: string = '10';
   @State listId: string = '';
   @State remindOn: boolean = false;
   /** 提醒提前量（分钟）：0=准时；选项与 REMIND_AHEAD 一致 */
@@ -632,7 +643,22 @@ export struct TaskEditDialog {
   private static readonly REMIND_AHEAD: number[] = [0, 5, 10, 15, 30, 60];
   private static readonly REMIND_LABELS: string[] =
     ['准时', '提前 5 分钟', '提前 10 分钟', '提前 15 分钟', '提前 30 分钟', '提前 1 小时'];
+  /**
+   * 重复结束条件候选（V1.1.1 收敛为两项：微软 To Do 不支持「到某天结束」的重复循环，
+   * 完整版 App 实证该选项在微软侧不可靠，故不再提供）。
+   * recurEndIdx 仍保留 2=旧数据「到某天结束」的兼容位：从完整版 App 同步下来的 #u 规则
+   * 打开弹窗时原样保留（value 显示「到某天结束」但无对应选项），用户不动就不丢。
+   */
+  private static readonly END_LABELS: string[] = ['永不结束', '共N次结束'];
   private pickedDate: Date = new Date();
+  /** 弹窗打开时的重复频率键：判定用户是否换过频率（换过则旧规则的间隔/周几不保留） */
+  private origRecurKey: string = '';
+  /** 弹窗打开时的结束次数：次数输入被清空/填废时兜底，避免「选了共N次却存成永不结束」 */
+  private origEndCount: number = 0;
+  /** 编辑回填的间隔（频率未变时保留，修复 monthly:2 编辑后退化为每月） */
+  private recurInterval: number = 1;
+  /** 编辑回填的周几集合（数字 1..7 csv；仅 weekly 多天时非空） */
+  private recurWeekDays: string = '';
 
   /**
    * 状态栏避让高度（vp）：整块浮层下移量。
@@ -739,6 +765,21 @@ export struct TaskEditDialog {
     this.calOn = this.initCalOn;
     this.pickedDate = new Date(this.initDueMs > 0 ? this.initDueMs : Date.now());
 
+    // 重复规则回填（V1.1.1）：优先完整规则串，保留间隔/周几/结束条件；
+    // 调用方未传规则串时退回旧的键下标口径
+    const ruleSource = this.initRecurRule.length > 0 ? this.initRecurRule
+      : (this.initRecurIdx > 0 && this.initRecurIdx < RecurUtil.KEYS.length
+        ? RecurUtil.KEYS[this.initRecurIdx] : '');
+    const parts = RecurUtil.decompose(ruleSource);
+    this.recurIdx = RecurUtil.index(ruleSource);
+    this.origRecurKey = parts.key;
+    this.recurInterval = parts.interval;
+    this.recurWeekDays = parts.weekDays;
+    this.recurEndIdx = parts.endType === 'count' ? 1 : (parts.endType === 'date' ? 2 : 0);
+    this.recurEndDate = parts.endDate;
+    this.origEndCount = parts.endType === 'count' && parts.count >= 1 ? parts.count : 0;
+    this.recurEndCountText = this.origEndCount >= 1 ? `${this.origEndCount}` : '10';
+
     // 目标清单：调用方指定优先 → 候选首项 → 空（无候选时由调用方兜底）
     if (this.initListId.length > 0) {
       this.listId = this.initListId;
@@ -763,6 +804,16 @@ export struct TaskEditDialog {
   private recurOptions(): SelectOption[] {
     const out: SelectOption[] = [];
     for (const label of RecurUtil.LABELS) {
+      const opt: SelectOption = { value: label };
+      out.push(opt);
+    }
+    return out;
+  }
+
+  /** 重复结束条件下拉的选项 */
+  private endOptions(): SelectOption[] {
+    const out: SelectOption[] = [];
+    for (const label of TaskEditDialog.END_LABELS) {
       const opt: SelectOption = { value: label };
       out.push(opt);
     }
@@ -876,10 +927,25 @@ export struct TaskEditDialog {
         steps.push({ name: name, checked: false });
       }
     }
+    // 重复规则组装（V1.1.1）：间隔/周几是「旧规则残留」，频率没变才保留（修复 monthly:2
+    // 编辑后退化为每月）；结束条件是**本次会话里用户的选择**，一律按 UI 当前状态组装——
+    // 若也按「频率未变」门槛保留，从「不重复」新设重复（或换频率）时刚选好的共N次
+    // 会被当旧残留丢掉，保存后重开变「永不结束」（真机反馈 bug）
+    let recur = '';
+    if (this.recurIdx > 0) {
+      const key = RecurUtil.KEYS[this.recurIdx];
+      const sameFreq = key === this.origRecurKey;
+      const endType = this.recurEndIdx === 1 ? 'count' : (this.recurEndIdx === 2 ? 'date' : 'none');
+      const countNum = Number(this.recurEndCountText);
+      const effCount = !Number.isNaN(countNum) && countNum >= 1 ? Math.floor(countNum)
+        : (this.origEndCount >= 1 ? this.origEndCount : 0);
+      recur = RecurUtil.compose(key, sameFreq ? this.recurInterval : 1,
+        sameFreq ? this.recurWeekDays : '', endType, this.recurEndDate, effCount);
+    }
     const out: TaskDraft = {
       title: this.title.trim(),
       dueMs: this.dueMs,
-      recur: RecurUtil.KEYS[this.recurIdx],
+      recur: recur,
       notes: this.notes,
       steps: steps,
       calOn: this.calOn,
@@ -1069,6 +1135,52 @@ export struct TaskEditDialog {
               })
           }
           .width('100%')
+
+          // 重复结束条件（V1.1.1）：选中重复才出现；只有「永不结束 / 共N次结束」两项
+          if (this.recurIdx > 0) {
+            Row({ space: 10 }) {
+              Text('结束条件')
+                .fontSize(15)
+                .fontColor($r('sys.color.font_primary'))
+                .layoutWeight(1)
+              Select(this.endOptions())
+                .selected(this.recurEndIdx === 1 ? 1 : 0)
+                .value(this.recurEndIdx === 2 ? '到某天结束' : TaskEditDialog.END_LABELS[this.recurEndIdx === 1 ? 1 : 0])
+                .onSelect((idx: number) => {
+                  // 微软 To Do 不支持「到某天结束」：重新选择即放弃旧数据里的 #u 段
+                  this.recurEndIdx = idx === 1 ? 1 : 0;
+                  if (this.recurEndIdx === 1) {
+                    const countNum = Number(this.recurEndCountText);
+                    if (Number.isNaN(countNum) || countNum < 1) {
+                      this.recurEndCountText = '10';
+                    }
+                  }
+                })
+            }
+            .width('100%')
+
+            if (this.recurEndIdx === 1) {
+              Row({ space: 10 }) {
+                Text('重复次数')
+                  .fontSize(15)
+                  .fontColor($r('sys.color.font_primary'))
+                  .layoutWeight(1)
+                TextInput({ text: this.recurEndCountText })
+                  .type(InputType.Number)
+                  .width(90)
+                  .height(36)
+                  .borderRadius(10)
+                  .backgroundColor(FILL_SOFT)
+                  .onChange((v: string) => {
+                    this.recurEndCountText = v;
+                  })
+                Text('次（含本期）')
+                  .fontSize(13)
+                  .fontColor($r('sys.color.font_tertiary'))
+              }
+              .width('100%')
+            }
+          }
 
           TextArea({ text: this.notes, placeholder: '备注' })
             .onChange((v: string) => {

@@ -5,7 +5,7 @@ import { WidgetService } from '../core/WidgetService';
 import { CalendarBridge } from '../core/CalendarBridge';
 import { ListTrashService } from '../core/ListTrashService';
 import { TodoListRow, TodoTaskRow, TaskDraft, LocalTaskPatch, emptyDraft } from '../model/TodoModels';
-import { StepUtil } from '../util/RecurUtil';
+import { StepUtil, RecurUtil } from '../util/RecurUtil';
 import { TimeUtil } from '../util/TimeUtil';
 import { errMsg } from '../util/ErrorUtil';
 import { TaskRow, EmptyHint, TaskEditDialog, TaskEditResult, BRAND, FILL_SOFT,
@@ -122,7 +122,8 @@ export struct ListDetailPage {
         initDueMs: isNew ? 0 : row.dueMs,
         initDueMin: isNew ? -1 : row.dueMin,
         initPriority: isNew ? 1 : (row.importance === 'high' ? 2 : (row.importance === 'low' ? 0 : 1)),
-        initRecurIdx: isNew ? 0 : recurIdxOf(row.recur),
+        initRecurIdx: isNew ? 0 : RecurUtil.index(row.recur),
+        initRecurRule: isNew ? '' : row.recur,
         initNotes: isNew ? '' : row.notes,
         initSteps: isNew ? '' : stepsTextOf(row.steps),
         initRemindMs: isNew ? 0 : row.remindMs,
@@ -193,9 +194,25 @@ export struct ListDetailPage {
 
   private async toggleDone(row: TodoTaskRow): Promise<void> {
     const completing = row.status !== 'completed';
+    // 轻提示必须在编辑前算好：行对象是活引用，编辑后 dueMs/recurDone 已推进
+    const toast = completing ? this.completeToast(row) : '已恢复';
     await StoreService.editLocalTask(this.ctx(), row.id,
       { status: completing ? 'completed' : 'notStarted' });
-    await this.afterChange(completing ? '已完成' : '已恢复');
+    await this.afterChange(toast);
+  }
+
+  /** 完成重复任务一期的轻提示：下一期日期 + 剩余期数（App 0.7.5 同款文案口径） */
+  private completeToast(row: TodoTaskRow): string {
+    if (row.recur.length === 0 || row.dueMs <= 0) {
+      return '已完成';
+    }
+    const next = RecurUtil.nextOccurrenceAfter(row.recur, row.dueMs);
+    if (next <= 0) {
+      return '已完成 · 系列已结束';
+    }
+    const remaining = RecurUtil.remainingCount(row.recur, (row.recurDone > 0 ? row.recurDone : 0) + 1);
+    const tail = remaining >= 0 ? `（剩 ${remaining} 期）` : '';
+    return `已完成 · 下次 ${TimeUtil.formatDate(next)}${tail}`;
   }
 
   /** 更多菜单里的删除清单：与清单页共用确认框与同一条删除链路 */
@@ -329,7 +346,7 @@ export struct ListDetailPage {
                     stepsDone: StepUtil.doneCount(StepUtil.decode(t.steps)),
                     stepsTotal: StepUtil.decode(t.steps).length,
                     hasNotes: t.notes.length > 0,
-                    recurLabel: t.recur.length > 0 ? '重复' : '',
+                    recurLabel: t.recur.length > 0 ? RecurUtil.label(t.recur) : '',
                     myDay: t.myDay === 1,
                     calOn: t.calOn === 1,
                     onToggle: () => this.toggleDone(t),
@@ -372,12 +389,6 @@ export struct ListDetailPage {
     }
     .hideTitleBar(true)
   }
-}
-
-function recurIdxOf(rule: string): number {
-  const keys: string[] = ['', 'daily', 'weekly', 'weekdays', 'monthly', 'yearly'];
-  const idx = keys.indexOf(rule.split(':')[0]);
-  return idx >= 0 ? idx : 0;
 }
 
 function stepsTextOf(stepsJson: string): string {
