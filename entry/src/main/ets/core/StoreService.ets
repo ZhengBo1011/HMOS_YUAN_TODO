@@ -198,13 +198,10 @@ export class StoreService {
     }
   }
 
-  private static readText(ctx: common.Context, name: string): string {
-    const p = StoreService.pathOf(ctx, name);
+  private static async readText(ctx: common.Context, name: string): Promise<string> {
+    const p: string = StoreService.pathOf(ctx, name);
     try {
-      if (!fs.accessSync(p)) {
-        return '';
-      }
-      return fs.readTextSync(p);
+      return await fs.readText(p);
     } catch (e) {
       return '';
     }
@@ -300,7 +297,17 @@ export class StoreService {
   }
 
   private static async loadInternal(ctx: common.Context): Promise<void> {
-    const listsText = StoreService.readText(ctx, F_LISTS);
+    // 全部读完后再更新内存，避免在切换快照的过程中让出执行权。
+    const texts: string[] = await Promise.all([
+      StoreService.readText(ctx, F_LISTS),
+      StoreService.readText(ctx, F_TASKS),
+      StoreService.readText(ctx, F_LOGS),
+      StoreService.readText(ctx, F_TRASH_LISTS)
+    ]);
+    const listsText: string = texts[0];
+    const tasksText: string = texts[1];
+    const logsText: string = texts[2];
+    const trashText: string = texts[3];
     StoreService.lists = [];
     if (listsText.length > 0) {
       try {
@@ -312,7 +319,6 @@ export class StoreService {
         StoreService.lists = [];
       }
     }
-    const tasksText = StoreService.readText(ctx, F_TASKS);
     StoreService.tasks = [];
     if (tasksText.length > 0) {
       try {
@@ -324,10 +330,8 @@ export class StoreService {
         StoreService.tasks = [];
       }
     }
-    const logsText = StoreService.readText(ctx, F_LOGS);
     StoreService.logs = [];
     StoreService.nextLogId = 1;
-    const trashText = StoreService.readText(ctx, F_TRASH_LISTS);
     StoreService.trashLists = [];
     if (trashText.length > 0) {
       try {
@@ -393,7 +397,7 @@ export class StoreService {
 
   /** 所有读写入口的前置：确保已装载且缓存与磁盘版本一致 */
   private static async ready(ctx: common.Context): Promise<void> {
-    if (!StoreService.loaded) {
+    if (!StoreService.loaded || StoreService.loading !== null) {
       await StoreService.load(ctx);
       return;
     }
